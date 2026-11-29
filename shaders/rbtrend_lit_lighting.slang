@@ -300,6 +300,23 @@ float3 transmitted(Surface s, LitSurface m, float3 position, float4 frag_coord) 
     return behind;
 }
 
+// A word's two halves as floats, the low one first. unpackHalf2x16ToFloat
+// (GLSL.std.450's UnpackHalf2x16) on SPIR-V and Metal, not f16tof32, which
+// Slang writes to SPIR-V through 16-bit types whose Int16 and Float16
+// capabilities a Vulkan device made without shaderInt16 and shaderFloat16
+// refuses (pCode-08740). HLSL's own f16tof32 on DXIL: Slang declares
+// unpackHalf2x16ToFloat shader model 6.6 there (E41012, "profile implicitly
+// upgraded", fatal under -warnings-as-errors at ps_6_0), though it writes
+// the same f16tof32. The same values on every target.
+float2 cover_unpack_halves(uint word) {
+    __target_switch {
+    case hlsl:
+        return f16tof32(uint2(word & 0xFFFFu, word >> 16u));
+    default:
+        return unpackHalf2x16ToFloat(word);
+    }
+}
+
 float cover_smoothstep(float t) {
     return t * t * (3.0 - 2.0 * t);
 }
@@ -334,13 +351,9 @@ void lit_cover(float3 position, float3 geometric, float amount, float porosity, 
     float above = cover_smoothstep(saturate((height - frame.w) * snow.z));
     float s     = snow.w * slope * above * amount;
     if (s > 0.0) {
-        // Two halves a word, the low one first. unpackHalf2x16ToFloat, not
-        // f16tof32: Slang writes f16tof32 to SPIR-V through 16-bit types,
-        // whose Int16 and Float16 capabilities a Vulkan device made without
-        // shaderInt16 and shaderFloat16 refuses (pCode-08740); this is
-        // GLSL.std.450's UnpackHalf2x16, the same values, no capability.
-        float2 rg        = unpackHalf2x16ToFloat(asuint(wet.z));
-        float2 ba        = unpackHalf2x16ToFloat(asuint(wet.w));
+        // Two halves a word, the low one first (cover_unpack_halves).
+        float2 rg        = cover_unpack_halves(asuint(wet.z));
+        float2 ba        = cover_unpack_halves(asuint(wet.w));
         float3 color     = float3(rg.x, rg.y, ba.x);
         albedo           = lerp(albedo, color, s);
         roughness        = lerp(roughness, ba.y, s);
