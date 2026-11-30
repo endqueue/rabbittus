@@ -396,8 +396,10 @@ static inline bool rbtrend_align_up_u64(
  * memory, [data_size] bytes at [data], the region's blocks exactly.
  * [size] is the texture's level 0, [layers] its layer count (1 for 3D).
  * The block goes to [out_block]. */
-static RBT_RESULT rbtrend_texture_region_valid(
-	crgpu_command_queue queue,
+/* The region's part of rbtrend_texture_region_valid: a level and a layer
+ * that exist, a region inside the level, a format with a texel block and a
+ * region on the block. Also COPY_TO_READBACK's (rbtrend_readback_prepare). */
+static RBT_RESULT rbtrend_texture_region_shape_valid(
 	uint32_t mip_levels,
 	uint32_t layers,
 	uint32_t mip_level,
@@ -406,14 +408,10 @@ static RBT_RESULT rbtrend_texture_region_valid(
 	const uint32_t offset[3],
 	const uint32_t extent[3],
 	CRGPU_FORMAT format,
-	const void *data,
-	uint64_t data_size,
 	rbtrend_texel_block *out_block,
 	RBTREND_ERROR *error) {
 	static const char axis[3][7] = {"width", "height", "depth"};
 	static const char off[3][9]  = {"x_offset", "y_offset", "z_offset"};
-	if (!queue)
-		return rbtrend_fail(error, RBT_RESULT_INVALID_ARGUMENT, "queue is NULL");
 	if (mip_level >= mip_levels)
 		return rbtrend_fail(error, RBT_RESULT_INVALID_ARGUMENT, "mip_level %u is not below the texture's %u mip levels", mip_level, mip_levels);
 	if (array_layer >= layers)
@@ -453,6 +451,37 @@ static RBT_RESULT rbtrend_texture_region_valid(
 				error, RBT_RESULT_INVALID_ARGUMENT, "%s %u from %s %u is neither a multiple of the format's block %s of %u nor reaches the level's %s of %u",
 				axis[i], extent[i], off[i], offset[i], side[i], block_side[i], axis[i], level);
 	}
+	*out_block = block;
+	return RBT_RESULT_OK;
+}
+
+/* The bytes of a region of [extent] in [block]s, tightly packed. */
+static uint64_t rbtrend_region_bytes(
+	const rbtrend_texel_block &block,
+	const uint32_t extent[3]) {
+	return (uint64_t)rbtrend_blocks_across(extent[0], block.width) * rbtrend_blocks_across(extent[1], block.height) * extent[2] * block.bytes;
+}
+
+static RBT_RESULT rbtrend_texture_region_valid(
+	crgpu_command_queue queue,
+	uint32_t mip_levels,
+	uint32_t layers,
+	uint32_t mip_level,
+	uint32_t array_layer,
+	const uint32_t size[3],
+	const uint32_t offset[3],
+	const uint32_t extent[3],
+	CRGPU_FORMAT format,
+	const void *data,
+	uint64_t data_size,
+	rbtrend_texel_block *out_block,
+	RBTREND_ERROR *error) {
+	if (!queue)
+		return rbtrend_fail(error, RBT_RESULT_INVALID_ARGUMENT, "queue is NULL");
+	rbtrend_texel_block block{};
+	if (const RBT_RESULT result =
+	        rbtrend_texture_region_shape_valid(mip_levels, layers, mip_level, array_layer, size, offset, extent, format, &block, error))
+		return result;
 	if (!data)
 		return rbtrend_fail(error, RBT_RESULT_INVALID_ARGUMENT, "data is NULL");
 	const uint64_t region_bytes =
@@ -463,16 +492,6 @@ static RBT_RESULT rbtrend_texture_region_valid(
 	*out_block = block;
 	return RBT_RESULT_OK;
 }
-
-/* How a region's rows of blocks are laid out: [rows] rows of [tight_row]
- * bytes in the caller's memory, [pitch] apart in staging, [depth] slices of
- * them. */
-struct rbtrend_region_layout {
-	uint64_t tight_row{0};
-	uint64_t pitch{0};
-	uint32_t rows{0};
-	uint32_t depth{1};
-};
 
 static RBT_RESULT rbtrend_region_layout_make(
 	crgpu_image image,
@@ -1938,5 +1957,243 @@ crgpu_sampler rbtrend_sampler_get_crgpu_sampler(rbtrend_sampler sampler) {
 	if (RBT_STALE(sampler, "rbtrend_sampler_get_crgpu_sampler", "sampler"))
 		return nullptr;
 	return sampler->sampler;
+}
+}
+
+/* ---- Read-back by request (rbtrendimages.h; card A83) ---- */
+
+// The readback's memory goes with it, once the GPU has finished what was
+// submitted before its destroy (its release is retired).
+rbtrend_readback_t::~rbtrend_readback_t() {
+	if (this->buffer) {
+		if (this->mapped)
+			crgpu_buffer_unmap(this->buffer);
+		crgpu_buffer_destroy(this->buffer);
+	}
+}
+
+/* A READBACK buffer of [capacity] bytes for a copy to write, mapped. On
+ * failure nothing is left and the message is in [error]. */
+static RBT_RESULT rbtrend_readback_buffer_make(
+	rbtrend_instance instance,
+	uint64_t capacity,
+	crgpu_buffer *out_buffer,
+	void **out_mapped,
+	RBTREND_ERROR *error) {
+	crgpu_buffer_desc desc{};
+	desc.base.type   = CR_STRUCT_TYPE_GPU_BUFFER_DESC;
+	desc.usage       = CRGPU_BUFFER_USAGE_TRANSFER_DST;
+	desc.memory_kind = CRGPU_MEMORY_KIND_READBACK;
+	desc.size        = capacity;
+	crgpu_buffer buffer = nullptr;
+	CR_RESULT sr        = crgpu_buffer_create(instance->desc.device, &desc, &buffer);
+	if (CR_FAILED(sr))
+		return rbtrend_fail_cr(error, sr, "creating a readback buffer of %llu bytes failed", (unsigned long long)capacity);
+	void *mapped = nullptr;
+	sr           = crgpu_buffer_map(buffer, 0, capacity, &mapped);
+	if (CR_FAILED(sr)) {
+		crgpu_buffer_destroy(buffer);
+		return rbtrend_fail_cr(error, sr, "mapping a readback buffer of %llu bytes failed", (unsigned long long)capacity);
+	}
+	*out_buffer = buffer;
+	*out_mapped = mapped;
+	return RBT_RESULT_OK;
+}
+
+/* The region's checks and layout, shared by rbtrend_readback_prepare and
+ * rbtrend_readback_fit: OK with [out_block] and [out_layout], or the
+ * refusal with its message. */
+static RBT_RESULT rbtrend_readback_region(
+	rbtrend_readback readback,
+	rbtrend_texture2d texture,
+	uint32_t mip_level,
+	uint32_t array_layer,
+	uint32_t x,
+	uint32_t y,
+	uint32_t width,
+	uint32_t height,
+	rbtrend_texel_block *out_block,
+	rbtrend_region_layout *out_layout,
+	RBTREND_ERROR *error) {
+	const uint32_t size[3]   = {texture->desc.width, texture->desc.height, 1};
+	const uint32_t offset[3] = {x, y, 0};
+	const uint32_t extent[3] = {width, height, 1};
+	rbtrend_texel_block block{};
+	if (const RBT_RESULT result = rbtrend_texture_region_shape_valid(texture->desc.mip_levels, texture->desc.array_layers, mip_level, array_layer, size,
+	                                                                 offset, extent, texture->desc.format, &block, error))
+		return result;
+	const uint64_t bytes = rbtrend_region_bytes(block, extent);
+	if (bytes > readback->size)
+		return rbtrend_fail(error, RBT_RESULT_INVALID_ARGUMENT, "the region is %llu bytes, larger than the readback's size of %llu",
+		                    (unsigned long long)bytes, (unsigned long long)readback->size);
+	if (const RBT_RESULT result = rbtrend_region_layout_make(texture->image, block, extent, out_layout, error))
+		return result;
+	*out_block = block;
+	return RBT_RESULT_OK;
+}
+
+RBT_RESULT rbtrend_readback_prepare(
+	rbtrend_readback readback,
+	rbtrend_texture2d texture,
+	uint32_t mip_level,
+	uint32_t array_layer,
+	uint32_t x,
+	uint32_t y,
+	uint32_t width,
+	uint32_t height,
+	crgpu_image_buffer_copy_desc *out_copy,
+	rbtrend_region_layout *out_layout,
+	RBTREND_ERROR *error) {
+	rbtrend_texel_block block{};
+	rbtrend_region_layout layout{};
+	if (const RBT_RESULT result = rbtrend_readback_region(readback, texture, mip_level, array_layer, x, y, width, height, &block, &layout, error))
+		return result;
+	// rbtrend_readback_fit made room before the compile recorded anything.
+	if (layout.pitch * layout.rows > readback->capacity)
+		return rbtrend_fail(error, RBT_RESULT_INVALID_ARGUMENT, "the region's rows take %llu bytes, and the readback holds %llu",
+		                    (unsigned long long)(layout.pitch * layout.rows), (unsigned long long)readback->capacity);
+	const uint32_t offset[3] = {x, y, 0};
+	const uint32_t extent[3] = {width, height, 1};
+	*out_copy                = rbtrend_region_copy(block, layout, false, 0, mip_level, array_layer, offset, extent);
+	*out_layout              = layout;
+	return RBT_RESULT_OK;
+}
+
+RBT_RESULT rbtrend_readback_fit(
+	rbtrend_readback readback,
+	rbtrend_texture2d texture,
+	uint32_t mip_level,
+	uint32_t array_layer,
+	uint32_t x,
+	uint32_t y,
+	uint32_t width,
+	uint32_t height,
+	RBTREND_ERROR *error) {
+	rbtrend_texel_block block{};
+	rbtrend_region_layout layout{};
+	if (rbtrend_readback_region(readback, texture, mip_level, array_layer, x, y, width, height, &block, &layout, nullptr) != RBT_RESULT_OK)
+		return RBT_RESULT_OK;
+	const uint64_t needed = layout.pitch * layout.rows;
+	if (needed <= readback->capacity)
+		return RBT_RESULT_OK;
+	// The old buffer's retire, promised before anything changes.
+	if (rbtrend_instance_reserve_release(readback->instance, 1) != RBT_RESULT_OK)
+		return rbtrend_fail(error, RBT_RESULT_OUT_OF_MEMORY, "no memory to release the readback's smaller buffer later");
+	crgpu_buffer buffer = nullptr;
+	void *mapped        = nullptr;
+	if (const RBT_RESULT result = rbtrend_readback_buffer_make(readback->instance, needed, &buffer, &mapped, error)) {
+		rbtrend_instance_unreserve_release(readback->instance, 1);
+		return result;
+	}
+	// A list compiled earlier copies into the old buffer, which goes once
+	// what was submitted so far has run: such a list is refused at submit.
+	rbtrend_instance_forget(readback->instance, readback);
+	crgpu_buffer_unmap(readback->buffer);
+	rbtrend_instance_retire(readback->instance, readback->buffer, &rbtrend_release_crgpu_buffer);
+	readback->buffer   = buffer;
+	readback->mapped   = mapped;
+	readback->capacity = needed;
+	readback->serial   = 0;
+	return RBT_RESULT_OK;
+}
+
+extern "C" {
+RBT_RESULT rbtrend_readback_create(
+    rbtrend_instance instance,
+    uint64_t size,
+    rbtrend_readback *out_readback,
+    RBTREND_ERROR *out_error) {
+	rbtrend_error_clear(out_error);
+	if (out_readback)
+		*out_readback = nullptr;
+	if (!instance)
+		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is NULL");
+	if (RBT_STALE(instance, "rbtrend_readback_create", "instance"))
+		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is destroyed");
+	RBTREND_ENTER(instance, "rbtrend_readback_create");
+	if (size == 0)
+		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "size is 0");
+	if (!out_readback)
+		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "out_readback is NULL");
+
+	rbtrend_readback_t *result = (rbtrend_readback_t *)malloc(sizeof(rbtrend_readback_t));
+	if (!result)
+		return rbtrend_fail(out_error, RBT_RESULT_OUT_OF_MEMORY, "no memory for the readback");
+	result = new (result) rbtrend_readback_t();
+	result->instance = instance;
+	result->size     = size;
+
+	// Tight rows first: Vulkan and Metal copy at a tight pitch, so this is
+	// all they ever need; a padded pitch (D3D12) grows it at a compile.
+	RBT_RESULT result_code = rbtrend_readback_buffer_make(instance, size, &result->buffer, &result->mapped, out_error);
+	if (result_code != RBT_RESULT_OK)
+		goto failedattempt;
+	result->capacity = size;
+	// Its destroy's retire, promised now so the destroy can't fail.
+	if (rbtrend_instance_reserve_release(instance, 1) != RBT_RESULT_OK) {
+		result_code = rbtrend_fail(out_error, RBT_RESULT_OUT_OF_MEMORY, "no memory to release the readback later");
+		goto failedattempt;
+	}
+	*out_readback = result;
+	return RBT_RESULT_OK;
+failedattempt:
+	result->~rbtrend_readback_t();
+	free(result);
+	return result_code;
+}
+
+void rbtrend_readback_destroy(rbtrend_readback readback) {
+	if (!readback)
+		return;
+	if (RBT_STALE(readback, "rbtrend_readback_destroy", "readback"))
+		return;
+	// A list compiled with a copy into it and not submitted would write it.
+	rbtrend_instance_forget(readback->instance, readback);
+	// Released once the GPU has finished everything submitted so far, its
+	// copy in flight included.
+	RBT_KILL(readback);
+	rbtrend_instance_retire(readback->instance, readback, &rbtrend_release_handle<rbtrend_readback_t>);
+}
+
+RBT_RESULT rbtrend_readback_read(
+    rbtrend_readback readback,
+    void *out_data,
+    uint64_t data_size,
+    RBTREND_ERROR *out_error) {
+	rbtrend_error_clear(out_error);
+	if (!readback)
+		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "readback is NULL");
+	if (RBT_STALE(readback, "rbtrend_readback_read", "readback"))
+		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "readback is destroyed");
+	rbtrend_instance instance = readback->instance;
+	RBTREND_ENTER(instance, "rbtrend_readback_read");
+	if (!out_data)
+		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "out_data is NULL");
+	const uint64_t serial = readback->serial;
+	if (serial == 0)
+		return rbtrend_fail(out_error, RBT_RESULT_NOT_FOUND, "no copy into the readback has been submitted since it was made or its memory replaced");
+	const rbtrend_region_layout layout = readback->layout;
+	const uint64_t region_bytes        = layout.tight_row * layout.rows;
+	if (data_size != region_bytes)
+		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "data_size is %llu, and the region is %llu bytes", (unsigned long long)data_size,
+		                    (unsigned long long)region_bytes);
+	// Only checks: a lost device is the fence's to report, whether or not
+	// it reached the serial.
+	uint64_t value      = serial;
+	const CR_RESULT sr  = crgpu_fence_wait(instance->desc.device, &instance->frame_fence, &value, 1, true, 0);
+	if (sr == CR_RESULT_GPU_DEVICE_LOST)
+		return rbtrend_fail(out_error, RBT_RESULT_REND_DEVICE_LOST, "the device is lost");
+	if (CR_FAILED(sr) && sr != CR_RESULT_GPU_FENCE_WAIT_TIMED_OUT)
+		return rbtrend_fail_cr(out_error, sr, "reading the instance's fence failed");
+	const uint64_t completed = rbtrend_instance_read_completed(instance);
+	if (completed < serial)
+		return rbtrend_fail(out_error, RBT_RESULT_NOT_FOUND, "the copy's submission %llu hasn't finished (%llu has)", (unsigned long long)serial,
+		                    (unsigned long long)completed);
+	const uint64_t padded = layout.pitch * layout.rows;
+	const CR_RESULT invalidated = crgpu_buffer_invalidate(readback->buffer, 0, padded);
+	if (CR_FAILED(invalidated))
+		return rbtrend_fail_cr(out_error, invalidated, "invalidating the readback's memory failed");
+	rbtrend_region_repack(layout, (uint8_t *)readback->mapped, (uint8_t *)out_data, false);
+	return RBT_RESULT_OK;
 }
 }

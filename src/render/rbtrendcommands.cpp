@@ -16,6 +16,11 @@
 #include <cstddef>
 #include <cstdio>
 
+// The command stays two cache lines as commands are added
+// (rbtrendcommands.h, `_padding`): every member inside the 120 bytes.
+static_assert(sizeof(((RBTREND_COMMAND *)nullptr)->_params._copy_to_readback) <= 120, "COPY_TO_READBACK's parameters outgrow _params");
+static_assert(sizeof(RBTREND_COMMAND) == 128, "RBTREND_COMMAND is no longer 128 bytes");
+
 rbtrend_command_list_t::~rbtrend_command_list_t() {
 	// The Carrottus GPU lists it recorded into are the instance's.
 	commands.clear();
@@ -524,6 +529,7 @@ void rbtrend_command_list_reset(rbtrend_command_list cmd_list) {
 	cmd_list->buffer_states.clear();
 	cmd_list->materials.clear();
 	cmd_list->particle_steps.clear();
+	cmd_list->readback_uses.clear();
 	rbtrend_render_target_give_back(cmd_list);
 	cmd_list->compiled           = false;
 	cmd_list->present_swap_chain = nullptr;
@@ -2182,6 +2188,27 @@ static void rbtrend_send_command_recorded(
 		else
 			p._steps = nullptr;
 	}
+	if (cmd._type == RBTREND_COMMAND_COPY_TO_READBACK) {
+		const auto &p     = cmd._params._copy_to_readback;
+		const char *fault = nullptr;
+		if (!p._texture)
+			fault = "_texture is NULL";
+		else if (RBT_STALE(p._texture, "rbtrend_command_list_send", "_texture"))
+			fault = "_texture is destroyed";
+		else if (p._texture->instance != cmd_list->instance)
+			fault = "_texture is of another instance";
+		else if (!p._readback)
+			fault = "_readback is NULL";
+		else if (RBT_STALE(p._readback, "rbtrend_command_list_send", "_readback"))
+			fault = "_readback is destroyed";
+		else if (p._readback->instance != cmd_list->instance)
+			fault = "_readback is of another instance";
+		if (fault) {
+			rbtrend_cmd_report(cmd_list, RBT_RESULT_INVALID_ARGUMENT, "COPY_TO_READBACK: %s", fault);
+			cmd_list->recording_error = true;
+			return;
+		}
+	}
 	if (cmd._type == RBTREND_COMMAND_DRAW_PARTICLES) {
 		const rbtrend_particles particles = cmd._params._draw_particles._particles;
 		const char *fault                 = nullptr;
@@ -3338,6 +3365,52 @@ static bool rbtrend_cmd_put_binding_set(
  * through the list's own layout tracking. False, reported, if the base level
  * of a layer has nothing in it as the list reaches the command, or the
  * texture's chain or pipeline can't be made. */
+/* COPY_TO_READBACK, outside a pass: the region checked (Rend's own
+ * messages), the level moved to a copy source and the copy recorded into
+ * the readback's memory, then the level moved back to the layout it was in.
+ * The copy is kept for the submission to mark the readback with. False,
+ * reported, for a region refused or a level with nothing in it. Throws
+ * std::bad_alloc. */
+static bool rbtrend_cmd_copy_to_readback(
+    rbtrend_command_list cmd_list,
+    const RBTREND_COMMAND &command) {
+	const auto &p = command._params._copy_to_readback;
+	crgpu_image_buffer_copy_desc copy{};
+	rbtrend_region_layout layout{};
+	RBTREND_ERROR error{};
+	if (rbtrend_readback_prepare(p._readback, p._texture, p._mip_level, p._array_layer, p._x, p._y, p._width, p._height, &copy, &layout, &error) !=
+	    RBT_RESULT_OK) {
+		rbtrend_cmd_report(cmd_list, RBT_RESULT_INVALID_ARGUMENT, "COPY_TO_READBACK: %s", error.message);
+		return false;
+	}
+	rbtrend_texture_range one{};
+	one.image       = p._texture->image;
+	one.tracking    = &p._texture->tracking;
+	one.base_mip    = p._mip_level;
+	one.mip_count   = 1;
+	one.base_layer  = p._array_layer;
+	one.layer_count = 1;
+	const size_t index                 = rbtrend_cmd_layout_use(cmd_list, one, p._mip_level, p._array_layer);
+	const CRGPU_IMAGE_LAYOUT was       = cmd_list->layout_uses[index].final_layout;
+	if (was == CRGPU_IMAGE_LAYOUT_UNDEFINED) {
+		rbtrend_cmd_report(cmd_list, RBT_RESULT_INVALID_ARGUMENT,
+		                   "COPY_TO_READBACK: level %u of layer %u has nothing in it, from before the list or earlier in it", p._mip_level, p._array_layer);
+		return false;
+	}
+	// What rbtrend_instance_forget looks for when the readback is destroyed
+	// or its memory replaced.
+	rbtrend_cmd_use_handle(cmd_list, p._readback);
+	rbtrend_cmd_transition_range(cmd_list, one, CRGPU_IMAGE_LAYOUT_TRANSFER_SRC, true);
+	const CR_RESULT copied = crgpu_command_list_copy_image_to_buffer(cmd_list->cmd_list, p._texture->image, p._readback->buffer, &copy);
+	rbtrend_cmd_transition_range(cmd_list, one, was, true);
+	if (CR_FAILED(copied)) {
+		rbtrend_cmd_report(cmd_list, rbtrend_result_from_cr(copied), "COPY_TO_READBACK: recording the copy failed (%s)", cr_result_str(copied));
+		return false;
+	}
+	rbtrend_push(cmd_list->readback_uses, rbtrend_readback_use{p._readback, layout});
+	return true;
+}
+
 static bool rbtrend_cmd_generate_mips(
     rbtrend_command_list cmd_list,
     rbtrend_texture2d texture,
@@ -6725,6 +6798,7 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 	cmd_list->timer_uses.clear();
 	cmd_list->materials.clear();
 	cmd_list->particle_steps.clear();
+	cmd_list->readback_uses.clear();
 	if (cmd_list->recording_error) {
 		// What the recording found, at the send that found it.
 		cmd_list->report_send = cmd_list->recording_send;
@@ -6759,6 +6833,21 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 				if (!built) {
 					cmd_list->materials.clear();
 					return scope.failed(RBT_RESULT_REND_GPU_FAILURE, "the compile failed");
+				}
+				continue;
+			}
+			// A readback's memory made large enough for its copy before
+			// anything is recorded, so no copy of this compile is into a
+			// buffer it replaces (rbtrend_readback_fit).
+			if (command._type == RBTREND_COMMAND_COPY_TO_READBACK) {
+				const auto &p = command._params._copy_to_readback;
+				RBTREND_ERROR fit_error{};
+				const RBT_RESULT fitted =
+				    rbtrend_readback_fit(p._readback, p._texture, p._mip_level, p._array_layer, p._x, p._y, p._width, p._height, &fit_error);
+				if (fitted != RBT_RESULT_OK) {
+					cmd_list->materials.clear();
+					rbtrend_cmd_report(cmd_list, fitted, "COPY_TO_READBACK: %s", fit_error.message);
+					return scope.failed(fitted, "the compile failed");
 				}
 				continue;
 			}
@@ -7356,6 +7445,15 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 				bound_compute_pipeline = nullptr;
 				break;
 			}
+			case RBTREND_COMMAND_COPY_TO_READBACK: {
+				if (in_pass) {
+					rbtrend_cmd_report(cmd_list, RBT_RESULT_INVALID_ARGUMENT, "COPY_TO_READBACK inside a rendering pass");
+					ok = false;
+					break;
+				}
+				ok = rbtrend_cmd_copy_to_readback(cmd_list, command);
+				break;
+			}
 			case RBTREND_COMMAND_BUILD_BLAS:
 			case RBTREND_COMMAND_BUILD_TLAS: {
 				if (in_pass) {
@@ -7542,6 +7640,7 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 		cmd_list->buffer_states.clear();
 		cmd_list->materials.clear();
 		cmd_list->particle_steps.clear();
+		cmd_list->readback_uses.clear();
 		cmd_list->present_swap_chain = nullptr;
 	}
 	cmd_list->compiled = ok;
@@ -7668,6 +7767,11 @@ RBT_RESULT rbtrend_command_list_submit(rbtrend_command_list cmd_list, crgpu_comm
 	for (const rbtrend_particles_use &use : cmd_list->particle_steps)
 		rbtrend_particles_submitted(use.particles, use.frame, serial);
 	cmd_list->particle_steps.clear();
+	// Each readback copied into holds this submission's copy now, the last
+	// in the list's order.
+	for (const rbtrend_readback_use &use : cmd_list->readback_uses)
+		rbtrend_readback_submitted(use.readback, serial, use.layout);
+	cmd_list->readback_uses.clear();
 
 	// A compile is one recording of the Carrottus GPU list, and Carrottus GPU submits a
 	// recording once. The recording may now be running, so the next compile

@@ -16,7 +16,9 @@
  * write the image layout Rend tracks for it, which
  * rbtrend_command_list_compile() reads and rbtrend_command_list_submit()
  * writes, so none of them overlaps a compile or submission of a list that
- * uses the texture. A readback blocks its caller.
+ * uses the texture. A texture's readback (rbtrend_texture2d_get_data())
+ * blocks its caller; a readback by request (rbtrend_readback_read()) never
+ * does.
  */
 
 #if __cplusplus
@@ -294,6 +296,98 @@ RBT_RESULT rbtrend_texture2d_get_data(
 	uint32_t y_offset,
 	uint32_t width,
 	uint32_t height,
+	void *out_data,
+	uint64_t data_size,
+	RBTREND_ERROR *out_error);
+
+/* ---- Read-back by request ---- */
+
+/**
+ * @brief Opaque handle to a readback: memory the CPU reads, holding one copy
+ * of a texture's region at a time.
+ *
+ * The way to read a picture of a frame without waiting for the GPU: the
+ * copy is recorded in a command list with the frame that drew the texture
+ * (RBTREND_COMMAND_COPY_TO_READBACK, rbtrendcommands.h) and read with
+ * rbtrend_readback_read() on a later frame, once the submission that holds
+ * it has run. Nothing here blocks, unlike rbtrend_texture2d_get_data().
+ *
+ * Thread: as every Rend object (rbtrendcontext.h, "Threads"): used by one
+ * caller at a time with everything else of its instance; its destroy may
+ * overlap calls on other handles.
+ */
+typedef struct rbtrend_readback_t *rbtrend_readback;
+
+/**
+ * @brief Makes a readback able to hold @p size bytes of copied texels.
+ *
+ * @p size counts the region's blocks in tightly packed rows, as
+ * rbtrend_readback_read() hands them over. The memory is
+ * CRGPU_MEMORY_KIND_READBACK; a row pitch the API needs (D3D12's 256 bytes)
+ * is Rend's to keep: when a copy's padded rows need more than the
+ * readback holds, the compile that records it replaces the memory with
+ * enough (an allocation, once for each larger shape), the copy before it
+ * then no longer readable and any other compiled list copying into the
+ * readback refused at submit, as for a resized texture. Vulkan and Metal
+ * take tight rows, so there a region no larger than @p size never does.
+ *
+ * @param[in]  instance     Instance the readback belongs to.
+ * @param[in]  size         The bytes of the largest region it holds,
+ *                          tightly packed. Never 0.
+ * @param[out] out_readback Receives the readback; NULL on failure.
+ * @param[out] out_error    Why it failed, when it did. May be NULL.
+ *
+ * @return RBT_RESULT_OK; RBT_RESULT_INVALID_ARGUMENT for a NULL @p instance
+ *         or @p out_readback, or a @p size of 0; RBT_RESULT_OUT_OF_MEMORY;
+ *         or the code for Carrottus GPU's result if the buffer can't be made
+ *         or mapped.
+ */
+RBT_RESULT rbtrend_readback_create(
+	rbtrend_instance instance,
+	uint64_t size,
+	rbtrend_readback *out_readback,
+	RBTREND_ERROR *out_error);
+
+/**
+ * @brief Destroys a readback.
+ *
+ * Its copy may still be in flight: its memory is released as a destroyed
+ * buffer's is (rbtrendcontext.h, "Destroying"), and a compiled list that
+ * copies into it is refused at submit. NULL does nothing.
+ *
+ * @param[in] readback Readback to destroy, or NULL.
+ */
+void rbtrend_readback_destroy(rbtrend_readback readback);
+
+/**
+ * @brief Reads the copy last recorded into a readback, once the GPU has run
+ * the submission that holds it; never waits.
+ *
+ * "Recorded" is a submitted RBTREND_COMMAND_COPY_TO_READBACK: a list
+ * compiled and not submitted leaves the readback as it was, unless its
+ * compile replaced the memory (rbtrend_readback_create()). A copy recorded
+ * before the last one was read replaces it, and the read then waits for the
+ * newer. The submission has run once rbtrend_instance_get_completed_submission()
+ * reaches it, which Rend reads from the GPU's fence at the call.
+ *
+ * @param[in]  readback  Readback to read.
+ * @param[out] out_data  Receives the region's blocks, tightly packed rows,
+ *                       top to bottom, in the texture's format (for an
+ *                       uncompressed format, height rows of width texels).
+ *                       Never NULL.
+ * @param[in]  data_size The bytes at @p out_data: exactly the region's.
+ * @param[out] out_error Why it failed, when it did. May be NULL.
+ *
+ * @return RBT_RESULT_OK, the copy read (a later read of the same copy reads
+ *         it again); RBT_RESULT_NOT_FOUND when no copy was recorded, or its
+ *         submission hasn't run yet, @p out_data not written (the caller
+ *         tries again on a later frame); RBT_RESULT_INVALID_ARGUMENT for a
+ *         NULL @p readback or @p out_data, or a @p data_size that isn't the
+ *         region's; RBT_RESULT_REND_DEVICE_LOST once the instance's device is
+ *         lost, @p out_data not written.
+ */
+RBT_RESULT rbtrend_readback_read(
+	rbtrend_readback readback,
 	void *out_data,
 	uint64_t data_size,
 	RBTREND_ERROR *out_error);

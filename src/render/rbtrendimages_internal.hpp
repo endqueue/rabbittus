@@ -416,6 +416,74 @@ typedef struct rbtrend_texture2d_t
 #endif
 } rbtrend_texture2d_t;
 
+/* A readback (rbtrendimages.h, "Read-back by request"; card A83): a
+ * CRGPU_MEMORY_KIND_READBACK buffer of [capacity] bytes, mapped for its
+ * life at [mapped]; [size] is the caller's, tightly packed. The copy last
+ * submitted: [serial] (0 for none), its rows laid out by [layout]. A compile
+ * writes [buffer], [mapped] and [capacity] where a copy's padded rows need
+ * more (rbtrend_readback_fit, which then sets [serial] to 0); a submission
+ * writes [serial] and [layout] (rbtrend_readback_submitted); a read reads
+ * them. All under the instance's one caller at a time. */
+typedef struct rbtrend_readback_t
+{
+    char *debug_name{nullptr};
+    RBT_STALE_TAG
+    rbtrend_readback_t() = default;
+    ~rbtrend_readback_t();
+    rbtrend_instance instance{nullptr};
+    uint64_t size{0};
+    crgpu_buffer buffer{nullptr};
+    void *mapped{nullptr};
+    uint64_t capacity{0};
+    uint64_t serial{0};
+    rbtrend_region_layout layout{};
+} rbtrend_readback_t;
+
+/* COPY_TO_READBACK's checks, for the compile, in the command's order of
+ * fields: the region of [texture] inside the level and on the format's
+ * block (rbtrend_texture2d_get_data()'s rules), its bytes tightly packed no
+ * more than [readback]'s size, and its padded rows inside the readback's
+ * memory (rbtrend_readback_fit makes room first). The copy into
+ * [out_copy] and the rows' layout into [out_layout]. RBT_RESULT_OK, or
+ * RBT_RESULT_INVALID_ARGUMENT with Rend's message in [error]. */
+RBT_RESULT rbtrend_readback_prepare(
+    rbtrend_readback readback,
+    rbtrend_texture2d texture,
+    uint32_t mip_level,
+    uint32_t array_layer,
+    uint32_t x,
+    uint32_t y,
+    uint32_t width,
+    uint32_t height,
+    crgpu_image_buffer_copy_desc *out_copy,
+    rbtrend_region_layout *out_layout,
+    RBTREND_ERROR *error);
+
+/* Makes [readback]'s memory hold the copy of [texture]'s region at the
+ * API's row pitch, before a compile records anything: where it doesn't, a
+ * buffer large enough replaces it, the old one retired, every other
+ * compiled list naming the readback made stale (rbtrend_instance_forget)
+ * and [serial] set to 0. A region rbtrend_readback_prepare refuses is left
+ * for it to report: RBT_RESULT_OK, nothing done. RBT_RESULT_OUT_OF_MEMORY or
+ * Carrottus GPU's code, with a message, where the buffer can't be made. */
+RBT_RESULT rbtrend_readback_fit(
+    rbtrend_readback readback,
+    rbtrend_texture2d texture,
+    uint32_t mip_level,
+    uint32_t array_layer,
+    uint32_t x,
+    uint32_t y,
+    uint32_t width,
+    uint32_t height,
+    RBTREND_ERROR *error);
+
+/* A submission at [serial] holds the copy laid out by [layout]: the read
+ * waits for it. */
+inline void rbtrend_readback_submitted(rbtrend_readback readback, uint64_t serial, const rbtrend_region_layout &layout) {
+    readback->serial = serial;
+    readback->layout = layout;
+}
+
 typedef struct rbtrend_texture3d_t
 {
     char *debug_name{nullptr};

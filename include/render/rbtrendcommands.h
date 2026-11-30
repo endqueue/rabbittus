@@ -1397,6 +1397,21 @@ enum {
 	 * nothing.
 	 */
 	RBTREND_COMMAND_DRAW_PARTICLES              = 55,
+	/**
+	 * Copies a region of `_texture` (`_mip_level`, `_array_layer`, `_x`,
+	 * `_y`, `_width`, `_height`, on the format's block as
+	 * rbtrend_texture2d_get_data()'s region) into `_readback`
+	 * (rbtrendimages.h, "Read-back by request"), for
+	 * rbtrend_readback_read() to read once the list's submission has run.
+	 *
+	 * Outside a pass, after what wrote the texture: a pass or dispatch
+	 * earlier in the list, or anything submitted before it. The level is
+	 * moved to a copy source for the copy and back to the layout it was in,
+	 * as a pass's target is. A copy into a readback whose last copy hasn't
+	 * been read replaces it. The submission marks the readback with its
+	 * serial; a list compiled and never submitted marks nothing.
+	 */
+	RBTREND_COMMAND_COPY_TO_READBACK            = 56,
 };
 
 /**
@@ -1947,6 +1962,24 @@ typedef struct RBTREND_COMMAND {
 			/** The system drawn. */
 			rbtrend_particles _particles;
 		} _draw_particles; /**< RBTREND_COMMAND_DRAW_PARTICLES. */
+		struct {
+			/** The texture read, of the list's instance. */
+			rbtrend_texture2d _texture;
+			/** The readback written, of the list's instance. */
+			rbtrend_readback _readback;
+			/** The level; below the texture's mip count. */
+			uint32_t _mip_level;
+			/** The layer; below the texture's layer count. */
+			uint32_t _array_layer;
+			/** Left edge of the region, in texels of the level, on the format's block. */
+			uint32_t _x;
+			/** Top edge of the region, in texels of the level, on the format's block. */
+			uint32_t _y;
+			/** Width of the region. Never 0; whole blocks, or reaching the level's edge. */
+			uint32_t _width;
+			/** Height of the region. Never 0; whole blocks, or reaching the level's edge. */
+			uint32_t _height;
+		} _copy_to_readback; /**< RBTREND_COMMAND_COPY_TO_READBACK. */
 		/**
 		 * Never read. Fixes `_params` at 120 bytes, so the command's size
 		 * stays 128 as commands are added: a new command's parameters fit
@@ -2106,6 +2139,8 @@ void rbtrend_command_list_reset(rbtrend_command_list cmd_list);
  *   color, a target that is not a RENDER_TARGET 2D view of one mip in a
  *   format a shader writes floats to, a source and target that share a mip
  *   of a layer, or a target whose texture GENERATE_MIPS refuses;
+ * - a COPY_TO_READBACK with a NULL or destroyed texture or readback, or
+ *   one of another instance;
  * - a BUILD_BLAS, BUILD_TLAS, LIT_SHADOW_MASK or LIT_PATH_TRACE on a
  *   device without CRGPU_FEATURE_RAY_QUERY (RBT_RESULT_UNSUPPORTED, naming
  *   the feature);
@@ -2242,6 +2277,10 @@ void rbtrend_command_list_send(
  *           the depth's size, or whose pipeline or sets can't be made;
  *         - a COPY_SCENE_COLOR inside a pass, or whose views, sets or
  *           pipelines can't be made;
+ *         - a COPY_TO_READBACK inside a pass, whose region isn't inside
+ *           the level, isn't on the format's block or is larger than the
+ *           readback's size (tightly packed), whose level has nothing in
+ *           it, or whose readback's memory can't be made larger;
  *         - a BUILD_BLAS, BUILD_TLAS, LIT_SHADOW_MASK or LIT_PATH_TRACE
  *           inside a pass; a REFIT of a BLAS never built, by a build that
  *           has completed or one earlier in the list; a COMPACT of a BLAS

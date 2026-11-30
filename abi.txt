@@ -152,6 +152,7 @@ const RBTREND_COMMAND_BLUR = 36
 const RBTREND_COMMAND_BUILD_BLAS = 41
 const RBTREND_COMMAND_BUILD_TLAS = 42
 const RBTREND_COMMAND_COPY_SCENE_COLOR = 39
+const RBTREND_COMMAND_COPY_TO_READBACK = 56
 const RBTREND_COMMAND_DISPATCH = 16
 const RBTREND_COMMAND_DISPATCH_MESH = 19
 const RBTREND_COMMAND_DRAW = 4
@@ -841,6 +842,9 @@ fn rbtrend_particles_get_shader RBT_RESULT (rbtrend_instance, RBTREND_PARTICLES_
 fn rbtrend_particles_set_depth RBT_RESULT (rbtrend_particles, rbtrend_texture_view, _Bool, RBTREND_ERROR *)
 fn rbtrend_particles_set_effect RBT_RESULT (rbtrend_particles, const RBTREND_PARTICLE_EFFECT *, RBTREND_ERROR *)
 fn rbtrend_particles_set_noise RBT_RESULT (rbtrend_particles, rbtrend_texture_view, RBTREND_ERROR *)
+fn rbtrend_readback_create RBT_RESULT (rbtrend_instance, uint64_t, rbtrend_readback *, RBTREND_ERROR *)
+fn rbtrend_readback_destroy void (rbtrend_readback)
+fn rbtrend_readback_read RBT_RESULT (rbtrend_readback, void *, uint64_t, RBTREND_ERROR *)
 fn rbtrend_render_pass_create RBT_RESULT (rbtrend_instance, const RBTREND_RENDER_PASS_DESC *, rbtrend_render_pass *, RBTREND_ERROR *)
 fn rbtrend_render_pass_destroy void (rbtrend_render_pass)
 fn rbtrend_render_pass_get_pipeline rbtrend_graphics_pipeline (rbtrend_render_pass)
@@ -1083,6 +1087,7 @@ opaque rbtrend_lit_environment_t
 opaque rbtrend_lit_scene_t
 opaque rbtrend_material_t
 opaque rbtrend_particles_t
+opaque rbtrend_readback_t
 opaque rbtrend_render_pass_t
 opaque rbtrend_sampler_t
 opaque rbtrend_shader_t
@@ -1746,6 +1751,8 @@ field RBTREND_COMMAND._params._build_tlas @8 struct {}
 field RBTREND_COMMAND._params._build_tlas._tlas @8 rbtrend_tlas
 field RBTREND_COMMAND._params._copy_scene_color @8 struct {}
 field RBTREND_COMMAND._params._copy_scene_color._source @8 rbtrend_texture_view
+field RBTREND_COMMAND._params._copy_to_readback @8 struct {}
+field RBTREND_COMMAND._params._copy_to_readback._texture @8 rbtrend_texture2d
 field RBTREND_COMMAND._params._dispatch @8 struct {}
 field RBTREND_COMMAND._params._dispatch._group_count_x @8 uint32_t
 field RBTREND_COMMAND._params._dispatch_mesh @8 struct {}
@@ -1843,6 +1850,7 @@ field RBTREND_COMMAND._params._bloom._target @16 rbtrend_texture_view
 field RBTREND_COMMAND._params._blur._target @16 rbtrend_texture_view
 field RBTREND_COMMAND._params._build_blas._mode @16 RBTREND_BUILD_MODE
 field RBTREND_COMMAND._params._copy_scene_color._target @16 rbtrend_texture_view
+field RBTREND_COMMAND._params._copy_to_readback._readback @16 rbtrend_readback
 field RBTREND_COMMAND._params._dispatch._group_count_z @16 uint32_t
 field RBTREND_COMMAND._params._dispatch_mesh._group_count_z @16 uint32_t
 field RBTREND_COMMAND._params._draw_indexed._base_vertex_location @16 int32_t
@@ -1886,6 +1894,7 @@ field RBTREND_COMMAND._params._auto_exposure._delta_time @24 float
 field RBTREND_COMMAND._params._begin_rendering._depth_target @24 RBTREND_DEPTH_TARGET
 field RBTREND_COMMAND._params._bloom._threshold @24 float
 field RBTREND_COMMAND._params._blur._sigma @24 float
+field RBTREND_COMMAND._params._copy_to_readback._mip_level @24 uint32_t
 field RBTREND_COMMAND._params._draw_indexed_instanced._start_instance_location @24 uint32_t
 field RBTREND_COMMAND._params._draw_indirect._draw_count @24 uint32_t
 field RBTREND_COMMAND._params._draw_texture._scaling @24 RBTREND_TEXTURE_SCALING
@@ -1903,6 +1912,7 @@ field RBTREND_COMMAND._params._particles_step._steps @24 const struct RBTREND_PA
 field RBTREND_COMMAND._params._present_texture._scaling @24 RBTREND_TEXTURE_SCALING
 field RBTREND_COMMAND._params._tone_map._exposure @24 float
 field RBTREND_COMMAND._params._bloom._knee @28 float
+field RBTREND_COMMAND._params._copy_to_readback._array_layer @28 uint32_t
 field RBTREND_COMMAND._params._draw_indirect._stride @28 uint32_t
 field RBTREND_COMMAND._params._draw_texture._filter @28 CRGPU_FILTER
 field RBTREND_COMMAND._params._lit_atmosphere_shells._min_steps @28 uint32_t
@@ -1910,6 +1920,7 @@ field RBTREND_COMMAND._params._lit_sky._turbidity @28 float
 field RBTREND_COMMAND._params._present_texture._filter @28 CRGPU_FILTER
 field RBTREND_COMMAND._params._tone_map._curve @28 RBTREND_TONE_CURVE
 field RBTREND_COMMAND._params._bloom._radius @32 float
+field RBTREND_COMMAND._params._copy_to_readback._x @32 uint32_t
 field RBTREND_COMMAND._params._draw_texture._border_color @32 float[4]
 field RBTREND_COMMAND._params._lit_ambient_occlusion._radius @32 float
 field RBTREND_COMMAND._params._lit_atmosphere_shells._max_steps @32 uint32_t
@@ -1925,11 +1936,13 @@ field RBTREND_COMMAND._params._particles_step._step_count @32 uint32_t
 field RBTREND_COMMAND._params._present_texture._border_color @32 float[4]
 field RBTREND_COMMAND._params._tone_map._encoding @32 RBTREND_COLOR_ENCODING
 field RBTREND_COMMAND._params._bloom._intensity @36 float
+field RBTREND_COMMAND._params._copy_to_readback._y @36 uint32_t
 field RBTREND_COMMAND._params._lit_ambient_occlusion._intensity @36 float
 field RBTREND_COMMAND._params._lit_clouds._max_steps @36 uint32_t
 field RBTREND_COMMAND._params._lit_fog._near_distance @36 float
 field RBTREND_COMMAND._params._lit_sky._ground_albedo @36 float[3]
 field RBTREND_COMMAND._params._bloom._levels @40 uint32_t
+field RBTREND_COMMAND._params._copy_to_readback._width @40 uint32_t
 field RBTREND_COMMAND._params._lit_atmosphere_shells._depth @40 rbtrend_texture_view
 field RBTREND_COMMAND._params._lit_clouds._light_steps @40 uint32_t
 field RBTREND_COMMAND._params._lit_fog._far_distance @40 float
@@ -1940,6 +1953,7 @@ field RBTREND_COMMAND._params._lit_ssr._reflection @40 rbtrend_texture_view
 field RBTREND_COMMAND._params._lit_trace_reflections._reflection @40 rbtrend_texture_view
 field RBTREND_COMMAND._params._outline._width @40 float
 field RBTREND_COMMAND._params._tone_map._auto_exposure @40 rbtrend_exposure
+field RBTREND_COMMAND._params._copy_to_readback._height @44 uint32_t
 field RBTREND_COMMAND._params._lit_clouds._max_distance @44 float
 field RBTREND_COMMAND._params._lit_fog._history_weight @44 float
 field RBTREND_COMMAND._params._bloom._mask @48 rbtrend_texture_view
@@ -3143,6 +3157,7 @@ typedef rbtrend_lit_environment = struct rbtrend_lit_environment_t *
 typedef rbtrend_lit_scene = struct rbtrend_lit_scene_t *
 typedef rbtrend_material = struct rbtrend_material_t *
 typedef rbtrend_particles = struct rbtrend_particles_t *
+typedef rbtrend_readback = struct rbtrend_readback_t *
 typedef rbtrend_render_pass = struct rbtrend_render_pass_t *
 typedef rbtrend_sampler = struct rbtrend_sampler_t *
 typedef rbtrend_shader = struct rbtrend_shader_t *

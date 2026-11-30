@@ -6996,7 +6996,7 @@ Metal and D3D12 never built), the header's comment as the draft's section
   `test_texture3d_sampled`'s as before); the Iris Xe unchanged but for
   card A82's 4. Release under validation the same on both adapters.
   rabbittus' 73 ctests in Debug, Release, `-asan` and `-tsan`, no report;
-  latran's Debug ctests over it 202 of 202.
+  a caller's Debug ctests over it 202 of 202.
 
 ### 62. Cascades anchored in a space that doesn't move (card L66, built 2026-11-17)
 
@@ -7499,3 +7499,59 @@ writer goes. Report Slang's `-preserve-params` keeping no bindings (and
 aborting on a `readonly RWByteAddressBuffer`, 2026.18.3); when Slang
 keeps them, the pass goes too. Run on the Mac and with the Metal check
 on Linux.
+
+### 69. Read-back by request (card A83, decided 2026-11-29 with you: a)
+
+`rbtrend_readback_draft.h` version 1, approved as written: a
+`rbtrend_readback` (memory the CPU reads, rows tightly packed),
+`RBTREND_COMMAND_COPY_TO_READBACK` recorded with the frame that drew the
+texture, and `rbtrend_readback_read()` returning `RBT_RESULT_NOT_FOUND`
+until the GPU has run its submission, never waiting. Additions only.
+
+**Built on the Mac 2026-11-30** (Apple M5 Pro, Metal; D3D12 and Vulkan
+written, the same code through Carrottus GPU's C API, not verified yet:
+card X64's port passes). In `include/render/rbtrendimages.h`, "Read-back by
+request" (the handle, `rbtrend_readback_create()`, `_destroy()`, `_read()`),
+and `rbtrendcommands.h` (`RBTREND_COMMAND_COPY_TO_READBACK = 56`, its
+`_copy_to_readback` member, 48 bytes of the 120; static_asserts in
+`rbtrendcommands.cpp`). How it is built:
+
+- The readback (`src/render/rbtrendimages_internal.hpp`): a
+  `CRGPU_MEMORY_KIND_READBACK` buffer mapped for its life, first the
+  caller's `size` (tight rows: what Vulkan and Metal copy at). A compile
+  whose copy's rows at the API's pitch
+  (`crgpu_image_get_buffer_copy_row_pitch_alignment()`, D3D12's 256) need
+  more replaces it before anything is recorded (`rbtrend_readback_fit`,
+  the compile's first walk): the old buffer retired, every other compiled
+  list naming the readback made stale, nothing readable until the next
+  copy's submission. An allocation once for each larger shape.
+- The command: refused at the send for a NULL, destroyed or foreign
+  texture or readback; at the compile inside a pass, for a region outside
+  the level, off the block, larger than the readback's size, or a level
+  with nothing in it (each with Rend's own message). Recorded outside a
+  pass: the level moved to TRANSFER_SRC and back to the layout it was in,
+  `crgpu_command_list_copy_image_to_buffer` into the readback; the readback
+  in the list's used handles, so its destroy (or a replacement) makes the
+  list stale. The compile keeps each copy (`readback_uses`); the
+  submission marks the readback with its serial and the rows' layout, so a
+  list compiled and never submitted leaves it as it was.
+- The read: `NOT_FOUND` with no copy submitted, or while
+  `rbtrend_instance_read_completed()` is below the copy's serial;
+  `REND_DEVICE_LOST` from a zero-timeout `crgpu_fence_wait()` on the
+  instance's fence (only checks); otherwise the memory invalidated and the
+  rows unpacked to tight rows. No allocation.
+- Tests (`../rabbittustests`): `test_readback_held` (a copy behind
+  `busy_comp.slang`'s loop read `NOT_FOUND` in about 15 us while it ran,
+  then the colour), `_replaced`, `_region`, `_formats` (42 formats on the
+  M5 Pro, byte for byte `rbtrend_texture2d_get_data()`'s),
+  `_destroyed_in_flight`, `_refusals`, `_device_lost` (Metal Debug, through
+  Carrottus GPU's seam, card S85); `test_frame_allocations`' read-back
+  scenario (none of ours); `rbtrend_readback_allocfail_tests`, the create's
+  nth-failure sweep through `tests/rbtarchive_allocfail.h`'s injector. All
+  seen pending against stubs first.
+- Not verified yet: the replacement on a padded pitch (D3D12 only; Metal's
+  pitch is tight, so no test on the Mac reaches it); Vulkan's host
+  visibility of the copy (as the particles' count, no host barrier: the
+  fence's wait and `crgpu_buffer_invalidate()`) and its synchronization
+  validation on two submissions' copies into one readback; the lost-device
+  test (Metal's seam only).

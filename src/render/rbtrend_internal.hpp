@@ -788,6 +788,26 @@ struct rbtrend_particles_use {
 };
 RBT_PLAIN_DATA(rbtrend_particles_use);
 
+/* How a region's rows of blocks are laid out: [rows] rows of [tight_row]
+ * bytes in the caller's memory, [pitch] apart in staging or a readback,
+ * [depth] slices of them. */
+struct rbtrend_region_layout {
+	uint64_t tight_row{0};
+	uint64_t pitch{0};
+	uint32_t rows{0};
+	uint32_t depth{1};
+};
+RBT_PLAIN_DATA(rbtrend_region_layout);
+
+/* A copy into a readback a compile recorded (RBTREND_COMMAND_COPY_TO_READBACK),
+ * in the list's order: its submission marks the readback with its serial and
+ * [layout]. */
+struct rbtrend_readback_use {
+	struct rbtrend_readback_t *readback;
+	rbtrend_region_layout layout;
+};
+RBT_PLAIN_DATA(rbtrend_readback_use);
+
 /* Appends [item] to [array], or throws std::bad_alloc: for the compile's
  * and submit's code, which turns that into RBT_RESULT_OUT_OF_MEMORY where it
  * catches it. */
@@ -922,6 +942,9 @@ typedef struct rbtrend_command_list_t {
 	 * - particle_clears: each step of one PARTICLES_STEP's clear flags
 	 *   (RBTREND_PARTICLES_STEP_CLEAR, _FIRST; rbtrendparticles_internal.hpp). */
 	eq::array<rbtrend_particles_use> particle_steps{};
+	/* - readback_uses: the copies into readbacks the last compile recorded
+	 *   (rbtrend_readback_use), for its submission to mark. */
+	eq::array<rbtrend_readback_use> readback_uses{};
 	eq::array<crgpu_buffer_barrier> particle_barriers{};
 	eq::array<uint8_t> particle_clears{};
 	/* - rt_accesses: each acceleration structure's access as the compile
