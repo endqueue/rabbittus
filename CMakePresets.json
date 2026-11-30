@@ -9,7 +9,6 @@
       "binaryDir": "${sourceDir}/build-windows-d3d12",
       "cacheVariables": {
         "GRAPHICS_BACKEND": "D3D12",
-        "LANGUAGE_BINDING": "NONE",
         "CMAKE_CONFIGURATION_TYPES": "Debug;Release;RelWithDebInfo"
       }
     },
@@ -21,7 +20,6 @@
       "binaryDir": "${sourceDir}/build-windows-vulkan",
       "cacheVariables": {
         "GRAPHICS_BACKEND": "Vulkan",
-        "LANGUAGE_BINDING": "NONE",
         "CMAKE_CONFIGURATION_TYPES": "Debug;Release;RelWithDebInfo"
       }
     },
@@ -32,7 +30,6 @@
       "binaryDir": "${sourceDir}/build-linux-vulkan",
       "cacheVariables": {
         "GRAPHICS_BACKEND": "Vulkan",
-        "LANGUAGE_BINDING": "NONE",
         "CMAKE_CONFIGURATION_TYPES": "Debug;Release;RelWithDebInfo"
       }
     },
@@ -43,7 +40,6 @@
       "binaryDir": "${sourceDir}/build-macos-metal",
       "cacheVariables": {
         "GRAPHICS_BACKEND": "Metal",
-        "LANGUAGE_BINDING": "NONE",
         "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
         "CMAKE_CONFIGURATION_TYPES": "Debug;Release;RelWithDebInfo"
       }
@@ -55,8 +51,6 @@
         "CMAKE_CONFIGURATION_TYPES": "Debug",
         "CMAKE_C_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
         "CMAKE_CXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
-        "CMAKE_OBJC_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
-        "CMAKE_OBJCXX_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined",
         "CMAKE_MODULE_LINKER_FLAGS": "-fsanitize=address,undefined"
@@ -69,8 +63,6 @@
         "CMAKE_CONFIGURATION_TYPES": "Debug",
         "CMAKE_C_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
         "CMAKE_CXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
-        "CMAKE_OBJC_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
-        "CMAKE_OBJCXX_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=thread",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=thread",
         "CMAKE_MODULE_LINKER_FLAGS": "-fsanitize=thread"
@@ -80,13 +72,19 @@
       "name": "rabbittus-macos-metal-asan",
       "displayName": "rabbittus macOS ASan+UBSan",
       "inherits": ["rabbittus-sanitize-asan", "rabbittus-macos-metal"],
-      "binaryDir": "${sourceDir}/build-macos-metal-asan"
+      "binaryDir": "${sourceDir}/build-macos-metal-asan",
+      "cacheVariables": {
+        "CMAKE_OBJC_FLAGS": "-fsanitize=address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
+      }
     },
     {
       "name": "rabbittus-macos-metal-tsan",
       "displayName": "rabbittus macOS TSan",
       "inherits": ["rabbittus-sanitize-tsan", "rabbittus-macos-metal"],
-      "binaryDir": "${sourceDir}/build-macos-metal-tsan"
+      "binaryDir": "${sourceDir}/build-macos-metal-tsan",
+      "cacheVariables": {
+        "CMAKE_OBJC_FLAGS": "-fsanitize=thread -fno-omit-frame-pointer"
+      }
     },
     {
       "name": "rabbittus-linux-vulkan-asan",
@@ -110,8 +108,6 @@
         "CARROTTUS_BUILD_TESTS": "OFF",
         "CMAKE_C_FLAGS": "-O1 -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
         "CMAKE_CXX_FLAGS": "-O1 -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
-        "CMAKE_OBJC_FLAGS": "-O1 -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
-        "CMAKE_OBJCXX_FLAGS": "-O1 -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer",
         "CMAKE_EXE_LINKER_FLAGS": "-fsanitize=address,undefined",
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined",
         "CMAKE_MODULE_LINKER_FLAGS": "-fsanitize=address,undefined"
@@ -126,7 +122,8 @@
         "CMAKE_C_COMPILER": "/opt/homebrew/opt/llvm/bin/clang",
         "CMAKE_CXX_COMPILER": "/opt/homebrew/opt/llvm/bin/clang++",
         "CMAKE_OBJC_COMPILER": "/opt/homebrew/opt/llvm/bin/clang",
-        "CMAKE_OBJCXX_COMPILER": "/opt/homebrew/opt/llvm/bin/clang++"
+        "CMAKE_OBJCXX_COMPILER": "/opt/homebrew/opt/llvm/bin/clang++",
+        "CMAKE_OBJC_FLAGS": "-O1 -fsanitize=fuzzer-no-link,address,undefined -fno-sanitize-recover=undefined -fno-omit-frame-pointer"
       }
     },
     {
@@ -184,7 +181,6 @@
         "CMAKE_SHARED_LINKER_FLAGS": "-fsanitize=address,undefined",
         "CMAKE_MODULE_LINKER_FLAGS": "-fsanitize=address,undefined",
         "GRAPHICS_BACKEND": "D3D12",
-        "LANGUAGE_BINDING": "NONE",
         "CMAKE_CONFIGURATION_TYPES": "RelWithDebInfo",
         "CMAKE_C_FLAGS_RELWITHDEBINFO": "-O1 -g",
         "CMAKE_CXX_FLAGS_RELWITHDEBINFO": "-O1 -g",

@@ -54,13 +54,22 @@ if(NOT TARGET rbtrend_reflect)
         get_filename_component(_rbtrend_carrottus_include ${CR_SHADERS_CMAKE} DIRECTORY)
         get_filename_component(_rbtrend_carrottus_include ${_rbtrend_carrottus_include}/../include ABSOLUTE)
         set(_rbtrend_reflect_dir ${CMAKE_BINARY_DIR}/rbtrend_reflect_host)
+        # The tool's build takes this build's generator (none is given), so
+        # Release is chosen as that generator does: CMAKE_BUILD_TYPE for a
+        # single-config one, --config below for a multi-config one, which
+        # would report CMAKE_BUILD_TYPE as unused.
+        get_property(_rbtrend_multi_config GLOBAL PROPERTY GENERATOR_IS_MULTI_CONFIG)
+        set(_rbtrend_reflect_build_type "")
+        if(NOT _rbtrend_multi_config)
+            set(_rbtrend_reflect_build_type -DCMAKE_BUILD_TYPE=Release)
+        endif()
         # Nothing of this build's toolchain is passed on: built with the
         # build machine's compiler, in Release, for the build machine.
         ExternalProject_Add(rbtrend_reflect_build
             SOURCE_DIR ${CMAKE_CURRENT_LIST_DIR}/../tools/rbtrend_reflect
             BINARY_DIR ${_rbtrend_reflect_dir}
             CMAKE_ARGS -DRBTREND_REFLECT_SPIRV_CROSS_DIR=${_rbtrend_reflect_spirv_cross}
-                       -DRBTREND_REFLECT_CARROTTUS_INCLUDE=${_rbtrend_carrottus_include} -DCMAKE_BUILD_TYPE=Release
+                       -DRBTREND_REFLECT_CARROTTUS_INCLUDE=${_rbtrend_carrottus_include} ${_rbtrend_reflect_build_type}
             BUILD_COMMAND ${CMAKE_COMMAND} --build ${_rbtrend_reflect_dir} --config Release
             INSTALL_COMMAND ""
             # Asked every time, so an edit to the tool or the reflection it

@@ -309,3 +309,22 @@ public float sky_view_eye_radius(AtmosphereMedium m, float radius) {
     float thickness = m.top_radius - m.bottom_radius;
     return max(radius, m.bottom_radius + thickness * 1e-4);
 }
+
+// The direction from the eye through a texel at [ndc] (clip space, +Y up),
+// unit, the way [view_direction] looks (card A82): read from
+// [view_projection]'s x, y and w rows alone, never its depth row, so every
+// depth mapping of one view (a far plane or none, reversed or not) gives
+// the same bits. A direction d from the eye reaches the texel where
+// (row x - ndc.x row w) . d and (row y - ndc.y row w) . d are both 0, so d
+// lies along their cross product; an orthographic view's row w is 0 and
+// leaves the view's own direction.
+public float3 atmosphere_view_ray(float4x4 view_projection, float2 ndc, float3 view_direction) {
+    float3 rx = view_projection[0].xyz;
+    float3 ry = view_projection[1].xyz;
+    float3 rw = view_projection[3].xyz;
+    float3 d  = normalize(cross(rx - ndc.x * rw, ry - ndc.y * rw));
+    // Either way round: the ray runs away from the eye.
+    if (dot(d, view_direction) < 0.0)
+        d = -d;
+    return d;
+}

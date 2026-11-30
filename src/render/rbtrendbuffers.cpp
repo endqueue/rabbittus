@@ -135,7 +135,7 @@ void rbtrend_buffer_store_destroy(rbtrend_buffer_store *store) {
 	// retire its write promised is given back.
 	size_t own = 0;
 	for (const rbtrend_buffer_upload &upload : store->uploads) {
-		if (upload.source == store->staging)
+		if (!upload.owns)
 			continue;
 		crgpu_buffer_destroy(upload.source);
 		++own;
@@ -171,20 +171,15 @@ static CR_RESULT rbtrend_buffer_write_mapped(crgpu_buffer target, uint64_t offse
 	return sr;
 }
 
-// A ONCE store's write: an UPLOAD buffer of the write's own, noted to be
+// An UPLOAD buffer of a write's own holding [size] bytes of [data], to be
 // copied and then retired. Its retire is promised here, so the submission
 // that copies it can't find the release queue full.
-static CR_RESULT rbtrend_buffer_store_write_own(
+static CR_RESULT rbtrend_buffer_upload_source_create(
     rbtrend_buffer_store *store,
-    uint64_t offset,
     uint64_t size,
-    const void *data) {
-	// The note's room first: with no memory for it, nothing is made.
-	try {
-		store->uploads.reserve(store->uploads.size() + 1);
-	} catch (const std::bad_alloc &) {
-		return CR_RESULT_OUT_OF_MEMORY;
-	}
+    const void *data,
+    crgpu_buffer *out_source) {
+	*out_source = nullptr;
 	if (rbtrend_instance_reserve_release(store->instance, 1) != RBT_RESULT_OK)
 		return CR_RESULT_OUT_OF_MEMORY;
 	crgpu_buffer_desc sd{};
@@ -204,71 +199,94 @@ static CR_RESULT rbtrend_buffer_store_write_own(
 		rbtrend_instance_unreserve_release(store->instance, 1);
 		return sr;
 	}
-	rbtrend_buffer_upload upload{};
-	upload.source        = source;
-	upload.source_offset = 0;
-	upload.offset        = offset;
-	upload.size          = size;
-	store->uploads.push_back(upload);
+	*out_source = source;
 	return CR_SUCCESS;
 }
 
-// A MANY store's write, into [staging], merged into the ranges it overlaps
-// or touches. The list stays sorted and disjoint, so it never holds more
-// than one range for each gap between writes, and a range never covers a
-// byte nothing wrote.
-static CR_RESULT rbtrend_buffer_store_write_staging(
+// A ONCE store's write: an upload buffer of the write's own, noted in write
+// order.
+static CR_RESULT rbtrend_buffer_store_write_own(
     rbtrend_buffer_store *store,
     uint64_t offset,
     uint64_t size,
     const void *data) {
-	// At most one range more: with no memory for it, nothing is written.
-	// Written bytes that no range named would never be copied.
+	// The note's room first: with no memory for it, nothing is made.
 	try {
 		store->uploads.reserve(store->uploads.size() + 1);
 	} catch (const std::bad_alloc &) {
 		return CR_RESULT_OUT_OF_MEMORY;
 	}
-	// And room for every waiting range to join the copies in flight at the
-	// submission that copies them, so the submission never allocates for
-	// it (card A62). Merging only shrinks the list, so one more than it
-	// holds now is enough.
-	if (!rbtrend_copies_reserve(store->copies_in_flight, store->uploads.size() + 1))
-		return CR_RESULT_OUT_OF_MEMORY;
-	CR_RESULT sr = rbtrend_buffer_write_mapped(store->staging, offset, size, data);
+	crgpu_buffer source = nullptr;
+	const CR_RESULT sr   = rbtrend_buffer_upload_source_create(store, size, data, &source);
 	if (CR_FAILED(sr))
 		return sr;
+	rbtrend_buffer_upload upload{};
+	upload.source        = source;
+	upload.source_offset = 0;
+	upload.offset        = offset;
+	upload.size          = size;
+	upload.owns          = true;
+	store->uploads.push_back(upload);
+	return CR_SUCCESS;
+}
 
-	std::vector<rbtrend_buffer_upload> &uploads = store->uploads;
-	uint64_t begin                             = offset;
-	uint64_t end                               = offset + size;
-	// The first range that ends at or after [begin]: every one before it
-	// ends short of the write and is left alone.
-	size_t first = 0;
-	while (first < uploads.size() && uploads[first].offset + uploads[first].size < begin)
-		++first;
-	// Every range from [first] that starts at or before [end] overlaps or
-	// touches the write, and becomes part of it.
-	size_t last = first;
-	while (last < uploads.size() && uploads[last].offset <= end) {
-		if (uploads[last].offset < begin)
-			begin = uploads[last].offset;
-		if (uploads[last].offset + uploads[last].size > end)
-			end = uploads[last].offset + uploads[last].size;
-		++last;
+// A MANY store's write (card A81): into [staging], or, over bytes a copy
+// of Rend's still reads from it, into an upload buffer of its own, so that
+// copy is never changed under it. Either way the write's bytes are cut out
+// of the waiting ranges and it is put in their place
+// (rbtrendcopies_internal.hpp), so no two ranges share a byte and the
+// order they are copied in never matters.
+static CR_RESULT rbtrend_buffer_store_write_staging(
+    rbtrend_buffer_store *store,
+    uint64_t offset,
+    uint64_t size,
+    const void *data) {
+	// At most two ranges more (one cut in two, and the write): with no
+	// memory for them, nothing is written. Written bytes that no range
+	// named would never be copied.
+	try {
+		store->uploads.reserve(store->uploads.size() + 2);
+	} catch (const std::bad_alloc &) {
+		return CR_RESULT_OUT_OF_MEMORY;
 	}
-	rbtrend_buffer_upload merged{};
-	merged.source        = store->staging;
-	merged.source_offset = begin;
-	merged.offset        = begin;
-	merged.size          = end - begin;
-	if (first == last) {
-		// Room was reserved above, so this doesn't allocate.
-		uploads.insert(uploads.begin() + (std::ptrdiff_t)first, merged);
-		return CR_SUCCESS;
+	// And room for every waiting range to join the copies in flight at the
+	// submission that copies them, so the submission never allocates for
+	// it (card A62).
+	eq::array<rbtrend_copy_in_flight> &copies = store->copies_in_flight;
+	if (!rbtrend_copies_reserve(copies, store->uploads.size() + 2))
+		return CR_RESULT_OUT_OF_MEMORY;
+	// Rend's own reads of the staging buffer: dropped as they finish, the
+	// fence read again only if one is past what is known.
+	bool apart                = false;
+	rbtrend_instance instance = store->instance;
+	if (!copies.empty()) {
+		if (copies[copies.size() - 1].serial > instance->completed_serial)
+			instance->completed_serial = rbtrend_instance_read_completed(instance);
+		rbtrend_copies_prune(copies, instance->completed_serial);
+		apart = rbtrend_copies_find_overlap(copies, offset, size) != SIZE_MAX;
 	}
-	uploads[first] = merged;
-	uploads.erase(uploads.begin() + (std::ptrdiff_t)first + 1, uploads.begin() + (std::ptrdiff_t)last);
+	rbtrend_buffer_upload upload{};
+	upload.offset = offset;
+	upload.size   = size;
+	if (apart) {
+		const CR_RESULT sr = rbtrend_buffer_upload_source_create(store, size, data, &upload.source);
+		if (CR_FAILED(sr))
+			return sr;
+		upload.source_offset = 0;
+		upload.owns          = true;
+	} else {
+		const CR_RESULT sr = rbtrend_buffer_write_mapped(store->staging, offset, size, data);
+		if (CR_FAILED(sr))
+			return sr;
+		upload.source        = store->staging;
+		upload.source_offset = offset;
+	}
+	// A buffer of a range written over whole, never submitted, goes now,
+	// with the retire its write promised.
+	rbtrend_uploads_write(store->uploads, upload, store->staging, [store](const rbtrend_buffer_upload &gone) {
+		crgpu_buffer_destroy(gone.source);
+		rbtrend_instance_unreserve_release(store->instance, 1);
+	});
 	return CR_SUCCESS;
 }
 
@@ -289,13 +307,16 @@ CR_RESULT rbtrend_buffer_store_write(
 
 void rbtrend_buffer_store_uploads_submitted(rbtrend_buffer_store *store, uint64_t serial) {
 	// A MANY store's ranges are read from its staging buffer until [serial]
-	// finishes: they join the copies in flight, which a write by its bytes
-	// won't write over. What has finished goes first; the fence is read
-	// only if something is kept.
+	// finishes: they join the copies in flight, which a write staged into
+	// the same bytes is staged apart from (card A81). What has finished goes
+	// first; the fence is read only if something is kept. A range staged
+	// apart reads a buffer of its own, which nothing writes again.
 	if (store->staging && !store->uploads.empty()) {
 		if (!store->copies_in_flight.empty())
 			rbtrend_copies_prune(store->copies_in_flight, rbtrend_instance_read_completed(store->instance));
 		for (const rbtrend_buffer_upload &upload : store->uploads) {
+			if (upload.source != store->staging)
+				continue;
 			// Room was reserved by the write that made the range.
 			const bool appended = rbtrend_copies_append(store->copies_in_flight, upload.offset, upload.size, serial);
 			assert(appended);
@@ -304,7 +325,7 @@ void rbtrend_buffer_store_uploads_submitted(rbtrend_buffer_store *store, uint64_
 	}
 	// Each retire was promised by the write that made the buffer.
 	for (const rbtrend_buffer_upload &upload : store->uploads)
-		if (upload.source != store->staging)
+		if (upload.owns)
 			rbtrend_instance_retire(store->instance, upload.source, &rbtrend_release_crgpu_buffer);
 	store->uploads.clear();
 }
@@ -788,18 +809,9 @@ RBT_RESULT rbtrend_buffer_write_after(rbtrend_buffer buffer, uint64_t offset, co
 		if (last_reader > instance->completed_serial)
 			return rbtrend_fail(out_error, RBT_RESULT_REND_IN_USE, "bytes %llu to %llu of the %s may be read by submission %llu, which hasn't finished (the GPU has finished %llu); nothing written", first_byte, last_byte, rbtrend_buffer_label(buffer, label), (unsigned long long)last_reader, (unsigned long long)instance->completed_serial);
 	}
+	// Bytes Rend's own copy of an earlier write still reads are staged
+	// apart from them by the store (card A81), never refused.
 	rbtrend_buffer_part *part = &buffer->parts[0];
-	eq::array<rbtrend_copy_in_flight> &copies = part->store.copies_in_flight;
-	if (!copies.empty()) {
-		// Rend's own reads of the staging buffer: dropped as they finish,
-		// the fence read again only if one is past what is known.
-		if (copies[copies.size() - 1].serial > instance->completed_serial)
-			instance->completed_serial = rbtrend_instance_read_completed(instance);
-		rbtrend_copies_prune(copies, instance->completed_serial);
-		const size_t overlap = rbtrend_copies_find_overlap(copies, offset, data_size);
-		if (overlap != SIZE_MAX)
-			return rbtrend_fail(out_error, RBT_RESULT_REND_IN_USE, "bytes %llu to %llu of the %s are still being copied to the device by submission %llu (an earlier write of them, bytes %llu to %llu), which hasn't finished (the GPU has finished %llu); nothing written", first_byte, last_byte, rbtrend_buffer_label(buffer, label), (unsigned long long)copies[overlap].serial, (unsigned long long)copies[overlap].offset, (unsigned long long)(copies[overlap].offset + (copies[overlap].size - 1)), (unsigned long long)instance->completed_serial);
-	}
 	const CR_RESULT sr = rbtrend_buffer_store_write(&part->store, offset, data_size, data);
 	if (CR_FAILED(sr))
 		return rbtrend_fail_cr(out_error, sr, "the bytes can't be written to the %s", rbtrend_buffer_label(buffer, label));

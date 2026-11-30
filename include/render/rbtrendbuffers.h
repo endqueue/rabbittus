@@ -87,9 +87,9 @@
  * (rbtrendcontext.h, "Submissions and their serials"). It may be made
  * while submitted work reads other bytes of the buffer. It is refused, in
  * every build, with RBT_RESULT_REND_IN_USE and nothing written, while that
- * submission hasn't finished, or while Rend's own copy of an earlier write
- * of any of those bytes to the device is in a submission that hasn't (a
- * buffer with a staging copy). Which submissions read which bytes is the
+ * submission hasn't finished. Rend's own copies of earlier writes (a buffer
+ * with a staging copy) never refuse it: a write over bytes still being
+ * copied is staged apart from them. Which submissions read which bytes is the
  * caller's to know: an indirect draw, a storage slot or a shader reads
  * them on the GPU, where Rend never sees which. Rend checks that the GPU
  * has passed the submission named, not that it was the right one to name.
@@ -326,15 +326,14 @@ RBT_RESULT rbtrend_buffer_write(
  * (rbtrend_instance_get_last_submission() when it was made), or 0 if no
  * submission has read them. The write is refused with
  * RBT_RESULT_REND_IN_USE, and nothing is written, while
- * rbtrend_instance_get_completed_submission() is below it; and on a buffer
- * with a staging copy, while Rend's copy of an earlier write of any of
- * those bytes is in a submission that hasn't finished. A caller that names
- * only submissions of frames rbtrend_instance_next_frame() has waited for,
- * or reads rbtrend_instance_get_completed_submission() before choosing the
- * bytes, is never refused. The check reads the fence only when
- * @p last_reader is past the last finished serial the instance has seen,
- * and checks Rend's copies in flight on a staged buffer, a few dozen
- * ranges at most for a few dozen writes a frame.
+ * rbtrend_instance_get_completed_submission() is below it. A caller that
+ * names only submissions of frames rbtrend_instance_next_frame() has
+ * waited for, or reads rbtrend_instance_get_completed_submission() before
+ * choosing the bytes, is never refused, on any device. The check reads the
+ * fence only when @p last_reader is past the last finished serial the
+ * instance has seen. On a buffer with a staging copy, a write of bytes
+ * Rend is still copying from an earlier write is staged apart from them,
+ * so that copy is never changed under it.
  *
  * Not for a buffer of per-frame copies, whose copies are kept apart
  * already ("Per-frame copies"), or one written once.
@@ -366,9 +365,8 @@ RBT_RESULT rbtrend_buffer_write(
  *         RBTREND_BUFFER_WRITES_ONCE, it has per-frame copies, or
  *         @p last_reader is above the last serial the instance has taken
  *         (the message names both); RBT_RESULT_REND_IN_USE if submission
- *         @p last_reader hasn't finished, or Rend's copy of an earlier write
- *         of any of the bytes is in a submission that hasn't (the message
- *         names the bytes, the serial and the latest finished);
+ *         @p last_reader hasn't finished (the message names the bytes, the
+ *         serial and the latest finished);
  *         RBT_RESULT_OUT_OF_MEMORY if there is no memory to note the write;
  *         or the code for Carrottus GPU's result if it can't be flushed or
  *         staged.

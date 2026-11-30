@@ -1,6 +1,7 @@
 // A slice of a scene's aerial volume (RBTREND_COMMAND_LIT_ATMOSPHERE, stage
 // 3 of the atmosphere): a froxel volume over the view's frustum, each texel
-// a ray from the eye through it (the block's inverse_view_projection), each
+// a ray from the eye through it (atmosphere_view_ray() over the block's
+// view_projection, card A82), each
 // slice the light scattered into that ray up to its distance (the slice's
 // end, slices even in distance to the block's aerial_distance), and its
 // transmittance there per channel, marched in the block's steps a slice:
@@ -51,14 +52,9 @@ AerialOut rbtrend_atmosphere_aerial_frag(float4 frag_coord : SV_Position) {
     // The texel's ray, the first row at the top, as the sky shader casts.
     float2 ndc = frag_coord.xy / params.size * 2.0 - 1.0;
     ndc.y      = -ndc.y;
-    // The ray between its points at depths 1 and 0, taken homogeneously, as
-    // the sky shader takes it: a far plane at infinity gives a direction.
-    float4 a   = mul(u_atmosphere.inverse_view_projection, float4(ndc, 1.0, 1.0));
-    float4 b   = mul(u_atmosphere.inverse_view_projection, float4(ndc, 0.0, 1.0));
-    float3 d   = normalize(b.xyz * a.w - a.xyz * b.w);
-    // Near at 0 or at 1: either way the ray runs away from the eye.
-    if (dot(d, u_atmosphere.view_direction.xyz) < 0.0)
-        d = -d;
+    // The ray from the projection's x, y and w rows, as the sky shader
+    // takes it: the same under every depth mapping of the view (card A82).
+    float3 d   = atmosphere_view_ray(u_atmosphere.view_projection, ndc, u_atmosphere.view_direction.xyz);
     // The eye as the sky-view takes it (under the ground, just above it).
     float3 o = u_atmosphere.frame_up.xyz * sky_view_eye_radius(m, u_atmosphere.frame_up.w);
     float slices = u_atmosphere.more_sizes.y;

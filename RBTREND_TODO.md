@@ -5675,6 +5675,44 @@ Wilkie's, so the prefilter is the cost, not the model. A cheaper fill
 (fewer samples for a smooth sky, or the prefilter spread over frames) is
 Rend's own work, not started.
 
+**Linux, 2026-11-25: card A82** (`prompts/x1_yoga_fixes_fedora.md` item
+12). On the Iris Xe (ANV, Mesa 26.2.6) `test_atmosphere_infinite_far`'s
+`below == 0` fails 4 a run: two texels of the black face differ by one
+level under the two projections not reversed, below the horizon
+((40, 52), (58, 59)). The aerial volume's rays are unprojected through
+the float `inverse_view_projection`, which carries the depth mapping,
+so they round differently by projection, below the horizon as above
+it; A68's "0 levels below the horizon" assumed them the same. **Decided
+2026-11-26 with you: a, amending A68.** The aerial volume's march
+(`rbtrend_atmosphere_aerial_frag.slang`) and the sky shader build each
+ray from the view's basis and the projection's x and y terms alone, never
+by unprojecting through `inverse_view_projection`, so every projection of
+one view marches the same rays (a few uniforms in Rend's own atmosphere
+block; no public change). `below == 0` stays, and the check across
+reversals above the horizon tightens to 0. **Built 2026-11-26 on Fedora**
+(the X1 Yoga, Vulkan, the Iris Xe and llvmpipe; Metal and D3D12 never
+built): `atmosphere_view_ray()` (`rbtrend_atmosphere_model.slang`) takes
+the ray along `cross(row x - ndc.x row w, row y - ndc.y row w)` of the
+view's `view_projection` (an orthographic view's row w 0 leaving the
+view's direction), turned along `view_direction`; the aerial volume's
+march and the sky shader read it, the atmosphere pass block carrying
+`view_projection` in `inverse_view_projection`'s place (same size). Rend
+is handed one matrix, not a view and a projection, so "the view's basis
+and the projection's x and y terms" are that matrix's x, y and w rows:
+the depth mapping lives in its z row alone, which no ray reads.
+- **Test:** `test_atmosphere_infinite_far` tightened to 0 everywhere (the
+  sky's `worst`, the face's `worst` and `across` too, `below` as it was);
+  before, on the Iris Xe, the face 1 apart from the reversed far plane's
+  above and below the horizon (4 failed checks a run), llvmpipe 1 above
+  it. After: 0 under all four projections on both adapters, above the
+  horizon and below.
+- **Figures:** none moved. Every other atmosphere, sky, cloud and fog
+  figure the GPU tests print is the same before and after, on both
+  adapters.
+- Not changed: the shell pass (`rbtrend_atmosphere_shell_frag.slang`)
+  and the other passes that unproject through `inverse_view_projection`
+  (clouds, fog, particles, reflections), outside the card.
+
 ### 53. A layered lit surface (card L68's Rend half, decided 2026-11-17)
 
 Decided 2026-11-17 with you: `rbtrend_lit_layers_draft.h` approved as
@@ -5732,7 +5770,14 @@ reflection only on the Mac's own route). From the approved draft
   emission; the cover over it; the fog over that; the reflecting
   variant's three targets) recorded from the build before the split
   (rabbittus 30047aa): the same bits after it, both devices, Debug and
-  Release. `lit_cover()` takes the surface's cover, porosity and the
+  Release. On Linux (2026-11-25, the X1 Yoga, Vulkan on Mesa
+  26.2.6, `prompts/x1_yoga_fixes_fedora.md` item 12) each device records
+  its own: the test's table is keyed by the backend and the adapter's
+  vendor and device IDs, a row naming its driver, and a device with no
+  row is "not checked". 30047aa is gone from the history (rebased), so
+  the Iris Xe's and llvmpipe's rows were recorded from the split's
+  parent, c1a2cc3, with rabbittustests 17263ce and carrottus 98d55ed in
+  scratch worktrees; the head's pictures are those bits on both. `lit_cover()` takes the surface's cover, porosity and the
   share that answers (`wet.x * responds`: 1 for a lit material, so its
   bits unchanged).
 - **The layered surface**: `RBTREND_LIT_SHADER_LAYERED_SURFACE_FRAGMENT`
@@ -6549,6 +6594,19 @@ it waits on the caller's transparency stage (the user's decision,
   (`lit_shade_as()`: no cut-out, none of the view's screen-space inputs),
   and `rbtrendparticles.h`'s "Out of scope" line on alpha modes went.
 
+**Linux, 2026-11-25** (the X1 Yoga, `prompts/x1_yoga_fixes_fedora.md`
+item 12): a system stepped more than once in one command list copied its
+alive count into the same word of its readback at every step, with no
+barrier between (`SYNC-HAZARD-WRITE-AFTER-WRITE`, `vkCmdCopyBuffer`, 4
+bytes at the frame's slot; `rabbittustests`' 61-step test, each device,
+cut to 10 a device by the layer's duplicate limit). The copy is now
+recorded once a system, at the end of the compile, after the system's
+last step (`rbtrend_cmd_particles_readbacks()`): what the readback holds
+is the last step's count, as before. `rbtrendparticles.h`'s "A step on
+the GPU" still names the copy among the arguments stage's work; a
+placement no caller can see, its wording left for a session that may
+change the header.
+
 ### 58. A directional light given a place (card L78, decided 2026-11-17)
 
 Decided 2026-11-17 with you (a, named in Rend's terms after comparing
@@ -6884,6 +6942,61 @@ device with memory of its own, the RTX A2000). As the draft names:
   running): 232 to 273 ns a write, the 48 ranges checked and the fence
   read each time. No staging memory is added: the count is ranges of the
   staging buffer a `MANY` store already had.
+
+**Linux, 2026-11-25: card A81** (`rbtrend_buffer_write_after_draft.h`,
+`prompts/x1_yoga_fixes_fedora.md` item 9). On llvmpipe, the first device
+the rule has run on whose stores are staged, `test_buffer_write_after`
+fails 22 checks a run: the refusal for Rend's copies in flight refuses
+the header's own promised caller (a slot never drawn, named 0, while
+`initial_data`'s copy runs). **Decided 2026-11-26 with you: a,
+staging apart** (`rbtrend_buffer_write_after_draft.h` approved as
+written). A write over bytes a copy in flight still reads is staged in an
+upload block of its own, as a `WRITES_ONCE` store's write is; the refusal
+for Rend's copies goes, `copies_in_flight` choosing where a write is
+staged; the uploads list keeps write order where ranges of its two
+sources overlap (a later staging write over a range staged apart staged
+apart too until submitted). The call's comment as the draft's section 3;
+tests `test_buffer_write_after_initial` (rabbittustests, failing first on
+every device) and two-source lists in `rbtrendcopies_tests`. **Built
+2026-11-26 on Fedora** (the X1 Yoga, Vulkan, the Iris Xe and llvmpipe;
+Metal and D3D12 never built), the header's comment as the draft's section
+3, no ABI change (`check.sh abi` passes):
+- **The store** (`rbtrendbuffers.cpp`): a staged `MANY` store's write
+  prunes its copies in flight (the fence read only past what is known) and,
+  over one of them, is staged in an upload buffer of its own
+  (`rbtrend_buffer_upload_source_create()`, shared with a `ONCE` store's
+  write, its retire promised by the write); `rbtrend_buffer_write()`'s
+  writes too, which before could write staging bytes a copy still read.
+  The refusal in `rbtrend_buffer_write_after()` is gone.
+- **The list, a shape of Claude's** (`rbtrendcopies_internal.hpp`,
+  `rbtrend_uploads_cut()` / `_insert()` / `_write()`; recorded in
+  `../claude_made_decisions.md`, open): in place of the draft's "a later
+  staging write over a range staged apart is staged apart too", every
+  write cuts its bytes out of the waiting ranges of both sources and is put
+  in by offset, staging ranges merged where they touch, so no two ranges
+  share a byte and the copies' order never matters (no write-after-write
+  between copies into one buffer in one list). A range staged apart that a
+  cut leaves in two keeps one owner of its buffer (`rbtrend_buffer_upload::owns`);
+  one covered whole is freed at once, never submitted.
+- **Tests, seen failing first:** `test_buffer_write_after_initial`
+  (rabbittustests) refused on both adapters' bare devices before the
+  change ("bytes 1024 to 1279 ... still being copied ... by submission
+  1"), slot 4 reading 1004 for 4444; after, accepted and read back on
+  every device, the Iris Xe's bare device written while the copy ran
+  (completed 49 of 50), the featured one directly, llvmpipe's copies
+  finished first (said not exercised). `test_buffer_write_after_staged`
+  expects the second write accepted now: staged apart while the copy ran
+  on both adapters (completed 46 of 47). `rbtrendcopies_tests`: two
+  two-source cases by hand and 20,000 random writes of both sources
+  against a byte model, each list checked sorted, disjoint, merged and
+  owned, the copies applied in reverse.
+- **Runs** (Debug, validation and synchronization validation, no
+  message): llvmpipe's `test_buffer_write_after` 22 to 0 (llvmpipe 32
+  failed checks to 10, the rest `test_clouds_density_probe`'s and
+  `test_texture3d_sampled`'s as before); the Iris Xe unchanged but for
+  card A82's 4. Release under validation the same on both adapters.
+  rabbittus' 73 ctests in Debug, Release, `-asan` and `-tsan`, no report;
+  latran's Debug ctests over it 202 of 202.
 
 ### 62. Cascades anchored in a space that doesn't move (card L66, built 2026-11-17)
 
@@ -7314,6 +7427,20 @@ belongs to.
    fullest buffer that has room, so lightly used buffers drain, and a trim
    that releases the spare buffer. Held until item 35 decides what the
    arena's bookkeeping is.
+
+**Linux, 2026-11-25** (the X1 Yoga, `prompts/x1_yoga_fixes_fedora.md`
+item 10): the snow's colour and roughness are unpacked as two pairs of
+halves (`unpackHalf2x16ToFloat`, SPIR-V's `UnpackHalf2x16`) in place of
+four `f16tof32`, which Slang lowered through 16-bit types: SPIR-V's
+`Int16` and `Float16`, in all five modules importing the lighting
+(`rbtrend_lit_frag`, `_lit_layered_frag`, `_lit_layered_reflect_frag`,
+`_lit_surface_reflect_frag`, `_particles_lit_frag`), which a device made
+without `shaderInt16` and `shaderFloat16` refuses
+(`VUID-VkShaderModuleCreateInfo-pCode-08740`, 20 a `rbtrend_gpu_tests`
+run on each adapter, and Windows' Vulkan runs). No module declares them
+now; the split's six pictures are the same bits on the Iris Xe and
+llvmpipe. Metal and D3D12 builds of the change owed (Slang compiles it
+for both targets).
 
 ### 65. GPU memory from heaps, after a census (card A80, decided 2026-11-24 with you)
 

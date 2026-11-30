@@ -616,13 +616,18 @@ RBT_RESULT rbtrend_instance_flush_upload_batch(
  *
  * A store written directly is mapped once, for its life ([mapped]). */
 struct rbtrend_buffer_upload {
-	/* Where the bytes are: [staging] for a MANY store, a buffer the upload
-	 * owns for a ONCE store. */
+	/* Where the bytes are: [staging], or a buffer of the write's own (a
+	 * ONCE store's every write, a MANY store's write staged apart; card
+	 * A81). */
 	crgpu_buffer source{nullptr};
 	uint64_t source_offset{0};
 	/* Where they go in the store's [buffer]. */
 	uint64_t offset{0};
 	uint64_t size{0};
+	/* This range retires [source] (or frees it, if never submitted): of the
+	 * pieces a later write leaves of one buffer, exactly one owns it. False
+	 * for a range of [staging]. */
+	bool owns{false};
 };
 
 struct rbtrend_buffer_store {
@@ -643,13 +648,14 @@ struct rbtrend_buffer_store {
 	/* The state [buffer] is used in, which a copy into it leaves it in. */
 	CRGPU_RESOURCE_STATE use_state{CRGPU_RESOURCE_STATE_COMMON};
 	/* Writes staged and not yet copied. A MANY store's are sorted by
-	 * offset, and no two overlap or touch; a ONCE store's are in the order
-	 * they were written. */
+	 * offset, no two share a byte and no two of [staging] touch, of two
+	 * sources (rbtrendcopies_internal.hpp, card A81); a ONCE store's are in
+	 * the order they were written. */
 	std::vector<rbtrend_buffer_upload> uploads{};
 	/* A staged MANY store's writes copied by submissions not known to have
 	 * finished, each with its serial, in serial order
-	 * (rbtrendcopies_internal.hpp; card A62): what
-	 * rbtrend_buffer_write_after() refuses to write over. A write reserves
+	 * (rbtrendcopies_internal.hpp; card A62): a write over one is staged
+	 * apart from [staging] (card A81). A write reserves
 	 * room for the ranges it may add, so the submission's append never
 	 * allocates. Empty on any other store. */
 	eq::array<rbtrend_copy_in_flight> copies_in_flight{};

@@ -29,7 +29,7 @@ public struct RbtrendAtmospherePass {
     public float4 sun_illuminance[2];      // rgb pi times its radiance
     public float4 environment_rotation[3]; // rows, the scene's space into the environment's
     public float4 array_sizes;             // xy the scene's atmosphere array's layers, in texels (a sky-view table read from layer 0 there)
-    public float4x4 inverse_view_projection; // the scene's view's, for the aerial volume's rays
+    public float4x4 view_projection;         // the scene's view's, for the aerial volume's rays (atmosphere_view_ray)
     public float4 view_direction;            // xyz unit: the way the scene's view looks
 };
 

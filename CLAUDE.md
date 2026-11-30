@@ -321,10 +321,14 @@ heap.
   (`rbtrend_instance_get_last_submission()`), and is refused in every build
   with `RBT_RESULT_REND_IN_USE`, nothing written, while that submission
   hasn't finished (`rbtrend_instance_get_completed_submission()`, the
-  fence clamped to the last serial taken, `rbtrend_instance_read_completed()`)
-  or while Rend's own copy of an earlier write of those bytes is in flight
-  on a staged store (`copies_in_flight`, `src/render/rbtrendcopies_internal.hpp`,
-  its room reserved by the write so a submission never allocates for it).
+  fence clamped to the last serial taken, `rbtrend_instance_read_completed()`).
+  Rend's own copies never refuse it (card A81, built 2026-11-26 on Fedora,
+  Vulkan): on a staged store a write over bytes a copy in flight still
+  reads (`copies_in_flight`, `src/render/rbtrendcopies_internal.hpp`, its
+  room reserved by the write so a submission never allocates for it) is
+  staged apart, in an upload buffer of its own, and the store's waiting
+  uploads, of the two sources, share no byte, so the order they are copied
+  in never matters.
 - Textures in block-compressed formats (BC1 to BC7, ASTC LDR; card A54,
   `rbtrendimages.h`, built 2026-11-17 on the Mac, D3D12 and Vulkan owed):
   `rbtrend_texture2d_create()` checks the format's feature on the device

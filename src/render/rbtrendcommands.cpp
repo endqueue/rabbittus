@@ -292,7 +292,8 @@ static CR_RESULT rbtrend_cmd_record_uploads(
 	crgpu_command_list_begin(upload);
 	crgpu_command_list_pipeline_barrier(upload, before.data, (uint32_t)before.size(), nullptr, 0);
 	// In each store's order: a ONCE store's uploads may overlap, and the
-	// later write is the one that has to land.
+	// later write is the one that has to land. A MANY store's share no
+	// byte (card A81).
 	for (rbtrend_buffer_store *store : cmd_list->staged_stores)
 		for (const rbtrend_buffer_upload &staged : store->uploads)
 			crgpu_command_list_copy_buffer(upload, staged.source, store->buffer, staged.source_offset, staged.offset, staged.size);
@@ -6032,6 +6033,38 @@ static bool rbtrend_particles_listed(rbtrend_command_list cmd_list, rbtrend_part
 	return false;
 }
 
+/* Each system the compile stepped: its count into its readback's copy of
+ * this frame, once, after its last step (a system with no effect's the
+ * clear's 0). Copied at every step, a system stepped twice in one list
+ * wrote the readback's word twice with nothing between, the second copy
+ * over the first: only the last is wanted. Recorded at the end of the
+ * compile, outside any pass. Throws std::bad_alloc. */
+static void rbtrend_cmd_particles_readbacks(rbtrend_command_list cmd_list) {
+	const eq::array<rbtrend_particles_use> &uses = cmd_list->particle_steps;
+	for (size_t i = 0; i < uses.size(); ++i) {
+		bool later = false;
+		for (size_t j = i + 1; j < uses.size(); ++j)
+			if (uses[j].particles == uses[i].particles)
+				later = true;
+		if (later)
+			continue;
+		rbtrend_buffer_store *store = &uses[i].particles->arguments->parts[0].store;
+		rbtrend_cmd_use_store(cmd_list, store);
+		rbtrend_cmd_transition_store(cmd_list, store, CRGPU_RESOURCE_STATE_COPY_SOURCE);
+	}
+	for (size_t i = 0; i < uses.size(); ++i) {
+		bool later = false;
+		for (size_t j = i + 1; j < uses.size(); ++j)
+			if (uses[j].particles == uses[i].particles)
+				later = true;
+		if (later)
+			continue;
+		const rbtrend_particles s = uses[i].particles;
+		crgpu_command_list_copy_buffer(cmd_list->cmd_list, s->arguments->parts[0].store.buffer, s->readback, RBTREND_PARTICLES_ARGS_ALIVE,
+		                               (uint64_t)uses[i].frame * RBTREND_PARTICLES_READBACK_STRIDE, sizeof(uint32_t));
+	}
+}
+
 /* Whether step [s], clearing where [clear], takes part in [stage]. */
 static bool rbtrend_particles_in_stage(const RBTREND_PARTICLES_STEP &s, uint8_t clear, uint32_t stage) {
 	const rbtrend_particles particles = s._particles;
@@ -6241,20 +6274,8 @@ static bool rbtrend_cmd_particles_step(rbtrend_command_list cmd_list, const RBTR
 	                                 RBTREND_PARTICLES_STAGE_ARGUMENTS, UINT32_MAX, UINT32_MAX, 1))
 		return false;
 
-	// Each system's count into its readback's copy of this frame: every
-	// step's, a system with no effect's the clear's 0.
-	{
-		for (uint32_t i = 0; i < count; ++i) {
-			rbtrend_buffer_store *store = &steps[i]._particles->arguments->parts[0].store;
-			rbtrend_cmd_use_store(cmd_list, store);
-			rbtrend_cmd_transition_store(cmd_list, store, CRGPU_RESOURCE_STATE_COPY_SOURCE);
-		}
-		for (uint32_t i = 0; i < count; ++i) {
-			const rbtrend_particles s = steps[i]._particles;
-			crgpu_command_list_copy_buffer(cmd_list->cmd_list, s->arguments->parts[0].store.buffer, s->readback, RBTREND_PARTICLES_ARGS_ALIVE,
-			                               (uint64_t)cmd_list->compiled_frame * RBTREND_PARTICLES_READBACK_STRIDE, sizeof(uint32_t));
-		}
-	}
+	// Each system's count reaches its readback at the end of the compile,
+	// after its last step (rbtrend_cmd_particles_readbacks).
 
 	// The sorts: each pass's count, scan and scatter for every sorted
 	// system before the next.
@@ -7473,6 +7494,9 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 			if (!ok)
 				break;
 		}
+		// The particle counts, once a system, after the list's last step.
+		if (ok && !in_pass)
+			rbtrend_cmd_particles_readbacks(cmd_list);
 	} catch (const std::bad_alloc &) {
 		rbtrend_cmd_report(cmd_list, RBT_RESULT_OUT_OF_MEMORY, "compile: out of memory");
 		ok = false;

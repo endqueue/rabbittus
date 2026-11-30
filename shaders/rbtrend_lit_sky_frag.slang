@@ -1,7 +1,8 @@
 // Rend's sky (rbtrendlit.h, RBTREND_LIT_SHADER_SKY_FRAGMENT): the scene's
 // environment as a background, for a pass over the whole target with
 // rbtrend_instance_get_fullscreen_vertex_shader(), drawn before the surfaces: each
-// texel looks along its ray through the view's inverse view_projection, and
+// texel looks along its ray through the view's view_projection (its x, y
+// and w rows, atmosphere_view_ray(), card A82), and
 // reads the environment's picture there, times its intensity and the
 // exposure, written out as the surface is. Black with no environment. Over
 // it, with or without one, the disc of each directional light that asks for
@@ -19,6 +20,7 @@ import rbtrend_lit_scene;
 import rbtrend_lit_bindings;
 import rbtrend_lit_atmosphere;
 import rbtrend_lit_fog;
+import rbtrend_atmosphere_model;
 
 [shader("fragment")]
 float4 rbtrend_lit_sky_frag(float4 frag_coord : SV_Position) : SV_Target0 {
@@ -26,16 +28,10 @@ float4 rbtrend_lit_sky_frag(float4 frag_coord : SV_Position) : SV_Target0 {
     // the target: y negated.
     float2 ndc       = frag_coord.xy * u_lit_scene.target_size.zw * 2.0 - 1.0;
     ndc.y            = -ndc.y;
-    // The ray between the texel's points at depths 1 and 0, taken
-    // homogeneously (as the shell pass takes it), so a projection whose far
-    // plane is at infinity, one point then at infinity (its w 0), gives a
-    // direction, not a division by 0.
-    float4 a         = mul(u_lit_scene.inverse_view_projection, float4(ndc, 1.0, 1.0));
-    float4 b         = mul(u_lit_scene.inverse_view_projection, float4(ndc, 0.0, 1.0));
-    float3 direction = normalize(b.xyz * a.w - a.xyz * b.w);
-    // Near at 0 or at 1: either way the ray runs away from the eye.
-    if (dot(direction, u_lit_scene.view_direction.xyz) < 0.0)
-        direction = -direction;
+    // The ray from the projection's x, y and w rows alone, never its depth
+    // row, so a far plane or none, reversed or not, gives the same bits
+    // (card A82, as the aerial volume takes it).
+    float3 direction = atmosphere_view_ray(u_lit_scene.view_projection, ndc, u_lit_scene.view_direction.xyz);
     float3 color = float3(0.0);
     if (lit_atmosphere_sky_drawn()) {
         color = lit_atmosphere_sky(direction);

@@ -46,7 +46,7 @@ struct rbtrend_atmosphere_pass_block {
 	float sun_illuminance[2][4];
 	float environment_rotation[12];
 	float array_sizes[4];
-	float inverse_view_projection[16];
+	float view_projection[16];
 	float view_direction[4];
 };
 RBT_PLAIN_DATA(rbtrend_atmosphere_pass_block);

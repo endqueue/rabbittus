@@ -52,7 +52,7 @@ static bool rbtrend_atmosphere_check_block(rbtrend_binding_layout layout) {
 	    {"sun_illuminance", MEMBER(B, sun_illuminance)},
 	    {"environment_rotation", MEMBER(B, environment_rotation)},
 	    {"array_sizes", MEMBER(B, array_sizes)},
-	    {"inverse_view_projection", MEMBER(B, inverse_view_projection)},
+	    {"view_projection", MEMBER(B, view_projection)},
 	    {"view_direction", MEMBER(B, view_direction)},
 	};
 	return rbtrend_lit_check_block(layout, 0, "RbtrendAtmospherePass", (uint32_t)sizeof(B), members, COUNT_OF(members));
@@ -297,7 +297,7 @@ void rbtrend_lit_scene_atmosphere_block(rbtrend_lit_scene scene, rbtrend_atmosph
 	out.array_sizes[0] = (float)scene->atmosphere_array_size[0];
 	out.array_sizes[1] = (float)scene->atmosphere_array_size[1];
 	out.array_sizes[2] = (float)scene->atmosphere_array_size[2];
-	memcpy(out.inverse_view_projection, b.inverse_view_projection, sizeof(out.inverse_view_projection));
+	memcpy(out.view_projection, b.view_projection, sizeof(out.view_projection));
 	memcpy(out.view_direction, b.view_direction, sizeof(out.view_direction));
 }
 
