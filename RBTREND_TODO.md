@@ -3601,7 +3601,7 @@ Left:
         BUILD_TLAS would read the TLAS's latest sealed state at submit, with
         instance writes as commands, a new card; refusing now keeps that an
         addition.
-      - **Card A43's measure:** the Dragon of CrGPUMeshShaders takes
+      - **Card A43's measure:** the Dragon of MeshletRender takes
         7,279,648 bytes of the arena (4,855,968 of vertices, 2,423,664 of
         indices); positions alone would make the vertices 1,213,992.
         On Metal (2026-11-01, the M5 Pro) its BLAS is 19,236,096 bytes,
