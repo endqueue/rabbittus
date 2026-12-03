@@ -5713,6 +5713,26 @@ the depth mapping lives in its z row alone, which no ray reads.
   and the other passes that unproject through `inverse_view_projection`
   (clouds, fog, particles, reflections), outside the card.
 
+**Built and run on Linux, Vulkan, on RADV, 2026-12-02** (the Fedora
+desktop's RX 7800 XT, Mesa 25.3.6, GCC 15.2.1 and clang 21.1.8;
+that run's record in the workspace's `prompts/`, Part 2):
+stages 2 to 4 and the shell pass compiled to SPIR-V on Linux for the
+first time, every `test_atmosphere_*` passing under validation,
+synchronization validation and GPU-assisted validation. RADV has
+`dualSrcBlend`, so the shells draw (the refusal path tested on the second
+device). Figures: the sky zenith (37, 78, 183), horizon (55, 66, 72),
+sunset (124, 22, 2), the Mac's re-recorded ones exactly; the sun through
+air (0.889, 0.758, 0.588) against Math's (0.887, 0.757, 0.587); aerial 8
+km (75, 62, 46) T 0.844, 24 km (68, 54, 39) T 0.625; the infinite far 0
+levels apart; shells crossing worst 1.33%, inside 0.142%. ANV and NVK
+(the ThinkPad) and D3D12 still owed. Measured (Release, `_measure`,
+the device with the tests' features): the tables 0.970 ms, the sky-view
+0.311, with the aerial volume 0.871 (the Mac's 1.1, 0.25 and 0.95); the
+shells at 1440p, a world from 4 radii 0.391 ms, half the view from low
+orbit 0.695, filled from 100 km 1.445, eight small worlds 0.235, inside
+at 32 steps (1080p) 1.889 (the Mac's 0.42 to 0.49, 1.04 to 1.13, 2.42 to
+2.46, 0.18, 3.14).
+
 ### 53. A layered lit surface (card L68's Rend half, decided 2026-11-17)
 
 Decided 2026-11-17 with you: `rbtrend_lit_layers_draft.h` approved as
@@ -7555,3 +7575,26 @@ and `rbtrendcommands.h` (`RBTREND_COMMAND_COPY_TO_READBACK = 56`, its
   fence's wait and `crgpu_buffer_invalidate()`) and its synchronization
   validation on two submissions' copies into one readback; the lost-device
   test (Metal's seam only).
+
+### 70. The staged store's reserves grown geometrically; transient views at new offsets (2026-12-01, the Fedora desktop)
+
+From a caller's no-allocation test on RADV (the RX 7800 XT, memory of
+its own), its Debug ctests on the Fedora desktop:
+
+- **Fixed:** a MANY store's staged write reserved exactly `size + 2`
+  (`store->uploads`, and `rbtrend_copies_reserve`), and a ONCE store's
+  `size + 1`. That bypassed the containers' doubling, so every new
+  high-water mark of the waiting ranges or of the copies in flight
+  reallocated inside a frame (12 a run, from
+  `rbtrend_buffer_write_after`). `rbtrend_grown_capacity`
+  (`rbtrendcopies_internal.hpp`) is at least doubling, used by all three.
+  Afterwards 0 of ours; rabbittus' Debug ctest 75 of 75.
+- **Open (card A84):** `rbtrend_transient_span_view` makes a Carrottus
+  view per (chunk, span offset, stride) and drops one unused at a
+  recycle. A render thread drawing spans at offsets it hasn't seen lately
+  makes views inside the frame (3 of ours, now and then, under load).
+  Decided 2026-12-02 with the user (card A84, a): a bind offset in
+  Carrottus GPU, drafted and approved first
+  (`carrottus/CRGPU_DEVICE_TODO.md`, "Vertex and index binds with an
+  offset"), then one view per chunk and stride here, the span's offset
+  passed at the bind.

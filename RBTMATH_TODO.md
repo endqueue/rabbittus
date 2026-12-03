@@ -276,6 +276,18 @@ six calls in its `ZEROES_SUCCEED`: a count of 0 is OK with any pointers).
   to 7.60 ms (11.7 to 11.9), now 23% faster than `portable_exp`'s 9.8;
   density 10.20 to 10.28 ns a point then 9.69 to 10.00. Windows and
   Linux owed (MSVC's `__forceinline` not compiled).
+- **Linux, 2026-12-02 (the Fedora desktop, x64, GCC 15.2.1):** the
+  library's bits are the Mac's, but the test's CRC was not: the 10,000
+  rays' origins are made in `rbtmathmedium_tests.c` (`x * 13000.0f -
+  6500.0f`), which was built with contraction on, and Apple's clang fuses
+  that into one FMA where x64's baseline has none. Built here with
+  `-mfma -ffp-contract=fast` the test gives `7d88a849`, the Mac's; with
+  contraction off, `9d1b03c8`. Fixed: `rbtmathmedium_tests` now takes
+  `rabbittus_no_contract` like every other bits test, so its rays are the
+  same everywhere and **its CRC is `9d1b03c8`** on every platform. The
+  Mac owes a run confirming it there (its `7d88a849` was over other rays;
+  every other record resting on the medium, Rend's and the caller's,
+  reads the library, not this test's rays).
 
 ## Cloud density (card A57, decided 2026-11-17)
 

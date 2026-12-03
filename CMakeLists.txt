@@ -949,6 +949,12 @@ if (RABBITTUS_BUILD_TESTS)
     target_link_libraries(rbtmathbvh_bench PRIVATE rabbittus)
     add_executable(rbtmathmedium_tests tests/rbtmathmedium_tests.c)
     target_link_libraries(rbtmathmedium_tests PRIVATE rabbittus)
+    # Its 10,000 rays' origins are worked out in the test (x * 13000 - 6500),
+    # so with no contraction either: Apple's clang fused them, so the CRC the
+    # Mac printed (7d88a849) was over other rays than x64's (found on Fedora
+    # 2026-12-02; RBTMATH_TODO.md, "Deterministic elementary
+    # functions").
+    rabbittus_no_contract(TARGETS rbtmathmedium_tests)
     add_test(NAME rbtmathmedium_tests COMMAND rbtmathmedium_tests)
     # RbtMath's noise (rbtmathnoise.h, card A56): the draft's section 10,
     # tests 1 to 13. Its inputs are worked out in the test, so with no

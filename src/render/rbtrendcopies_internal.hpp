@@ -43,12 +43,25 @@ struct rbtrend_copy_in_flight {
 };
 RBT_PLAIN_DATA(rbtrend_copy_in_flight);
 
-/* Room for [more] appends past what [copies] holds. False, with nothing
- * changed, if there is no memory for it. */
+/* The capacity to reserve for [needed] elements where [capacity] are held:
+ * [capacity] if enough, else at least twice it. A reserve of exactly what
+ * is needed defeats the containers' doubling, so a list whose high-water
+ * mark creeps up by one or two (the waiting ranges, the copies in flight)
+ * allocated at every new mark, in the steady state of a frame (2026-12-01:
+ * a caller's no-allocation test on RADV, 12 a run). */
+inline size_t rbtrend_grown_capacity(size_t capacity, size_t needed) {
+	if (needed <= capacity)
+		return capacity;
+	return needed > capacity * 2 ? needed : capacity * 2;
+}
+
+/* Room for [more] appends past what [copies] holds, grown geometrically
+ * (rbtrend_grown_capacity). False, with nothing changed, if there is no
+ * memory for it. */
 inline bool rbtrend_copies_reserve(eq::array<rbtrend_copy_in_flight> &copies, size_t more) {
 	if (copies.capacity - copies.size() >= more)
 		return true;
-	return copies.reserve(copies.size() + more) == EQ_SUCCESS;
+	return copies.reserve(rbtrend_grown_capacity(copies.capacity, copies.size() + more)) == EQ_SUCCESS;
 }
 
 /* Appends a range copied by [serial], at or after every serial the list

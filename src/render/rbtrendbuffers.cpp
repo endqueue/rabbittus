@@ -212,7 +212,7 @@ static CR_RESULT rbtrend_buffer_store_write_own(
     const void *data) {
 	// The note's room first: with no memory for it, nothing is made.
 	try {
-		store->uploads.reserve(store->uploads.size() + 1);
+		store->uploads.reserve(rbtrend_grown_capacity(store->uploads.capacity(), store->uploads.size() + 1));
 	} catch (const std::bad_alloc &) {
 		return CR_RESULT_OUT_OF_MEMORY;
 	}
@@ -245,7 +245,7 @@ static CR_RESULT rbtrend_buffer_store_write_staging(
 	// memory for them, nothing is written. Written bytes that no range
 	// named would never be copied.
 	try {
-		store->uploads.reserve(store->uploads.size() + 2);
+		store->uploads.reserve(rbtrend_grown_capacity(store->uploads.capacity(), store->uploads.size() + 2));
 	} catch (const std::bad_alloc &) {
 		return CR_RESULT_OUT_OF_MEMORY;
 	}
