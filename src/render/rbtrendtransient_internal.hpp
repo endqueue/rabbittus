@@ -13,23 +13,9 @@
 #include "render/rbtrendcontext.h"
 #include "render/rbtrendtransient.h"
 
-#include "../rbtplaindata.hpp"
-#include <eqstd.hpp>
 #include <crgpu.h>
 
 #include <vector>
-
-/* A view of a transient chunk from [offset] to its end, for spans that
- * start there with [stride]; [size] is the view's. */
-struct rbtrend_transient_view {
-	crgpu_buffer_view view;
-	uint64_t offset;
-	uint64_t stride;
-	uint64_t size;
-	/* Asked for since the chunk's frame was last rewound. */
-	bool used;
-};
-RBT_PLAIN_DATA(rbtrend_transient_view);
 
 struct rbtrend_transient_chunk {
 	/* Vertex, index and transfer source usage, mapped for as long as it
@@ -42,14 +28,6 @@ struct rbtrend_transient_chunk {
 	/* Made for one span larger than the arena's chunk size: destroyed when
 	 * its frame is rewound, where an ordinary chunk is kept and used again. */
 	bool dedicated{false};
-	/* The views command lists bound spans of this chunk through, one per
-	 * offset and stride, each reaching the chunk's end. A frame whose spans
-	 * start where the last turn of its index's did (whatever their sizes)
-	 * asks for the same views, so one asked for again is the one already made, and a
-	 * rewind destroys only those the turn before it didn't ask for: a
-	 * steady frame makes no view, and one that changes keeps no more than
-	 * it uses (no allocation per frame, ROADMAP.md 3.1). */
-	eq::array<rbtrend_transient_view> views;
 };
 
 struct rbtrend_transient_frame {
@@ -102,13 +80,12 @@ bool rbtrend_transient_allocate_staging(
     uint64_t alignment,
     RBTREND_TRANSIENT_SPAN *out_span);
 
-/* A view of [span] with elements of [stride] bytes, for a command list to
- * bind. It is the arena's: destroyed when the span's frame is rewound.
- * [span] has passed rbtrend_transient_span_valid. */
-CR_RESULT rbtrend_transient_span_view(
-    rbtrend_instance instance,
-    const RBTREND_TRANSIENT_SPAN *span,
-    uint64_t stride,
-    crgpu_buffer_view *out_view);
+/* The Carrottus GPU buffer [span] lies in, at its _offset, for a command
+ * list to bind a range of: nothing is made for a span, whatever its offset
+ * or the stride it is read at (card A84). [span] has passed
+ * rbtrend_transient_span_valid. */
+static inline crgpu_buffer rbtrend_transient_span_buffer(const RBTREND_TRANSIENT_SPAN *span) {
+	return ((const rbtrend_transient_chunk *)span->_chunk)->buffer;
+}
 
 #endif // RBTREND_TRANSIENT_INTERNAL_HPP

@@ -10,50 +10,14 @@
 #include <new>
 
 // Each part is destroyed only as far as it was made: a buffer that failed
-// to create may have parts with no view or an empty store. Views go before
-// the buffer they are of.
+// to create may have parts with an empty store.
 rbtrend_buffer_t::~rbtrend_buffer_t() {
 	for (rbtrend_buffer_part &part : this->parts) {
-		for (const rbtrend_buffer_part::stride_view &known : part.vertex_views)
-			crgpu_buffer_view_destroy(known.view);
-		if (part.view)
-			crgpu_buffer_view_destroy(part.view);
 		rbtrend_buffer_store_destroy(&part.store);
 	}
 	// The desc's name is the copy made at creation; the handle's may have
 	// been set by the caller since (RBT_SET_DEBUG_NAME), and isn't ours.
 	free((char *)this->desc.debug_name);
-}
-
-CR_RESULT rbtrend_buffer_vertex_view(
-    rbtrend_buffer_part *part,
-    uint32_t stride,
-    crgpu_buffer_view *out_view) {
-	for (const rbtrend_buffer_part::stride_view &known : part->vertex_views) {
-		if (known.stride != stride)
-			continue;
-		*out_view = known.view;
-		return CR_SUCCESS;
-	}
-	// Room first: with none, no view is made.
-	try {
-		part->vertex_views.reserve(part->vertex_views.size() + 1);
-	} catch (const std::bad_alloc &) {
-		return CR_RESULT_OUT_OF_MEMORY;
-	}
-	crgpu_buffer_view_desc vd{};
-	vd.base.type                 = CR_STRUCT_TYPE_GPU_BUFFER_VIEW_DESC;
-	vd.parent_buffer             = part->store.buffer;
-	vd.offset_from_parent_buffer = 0;
-	vd.stride                    = stride;
-	vd.size                      = part->store.size;
-	crgpu_buffer_view view     = nullptr;
-	CR_RESULT sr                = crgpu_buffer_view_create(part->store.buffer, &vd, &view);
-	if (CR_FAILED(sr))
-		return sr;
-	part->vertex_views.push_back({stride, view});
-	*out_view = view;
-	return CR_SUCCESS;
 }
 
 CR_RESULT rbtrend_buffer_store_create(
@@ -366,7 +330,7 @@ static void rbtrend_buffer_cr_usage(RBTREND_BUFFER_USAGE usage, CRGPU_BUFFER_USA
 	*out_state = state;
 }
 
-// Makes [part]'s store and its view, and writes [data] if there is any.
+// Makes [part]'s store, and writes [data] if there is any.
 static RBT_RESULT rbtrend_buffer_part_create(
     rbtrend_buffer buffer,
     rbtrend_buffer_part *part,
@@ -380,22 +344,6 @@ static RBT_RESULT rbtrend_buffer_part_create(
 	if (CR_FAILED(sr))
 		return rbtrend_fail_cr(out_error, sr, "a buffer of %llu bytes can't be created", (unsigned long long)desc.size);
 	part->store.multi_state = (desc.usage & RBTREND_BUFFER_USAGE_STORAGE) && (desc.usage & RBTREND_BUFFER_USAGE_INDIRECT_ARGUMENTS);
-
-	// An index buffer is bound through a view at its index stride, a storage
-	// buffer through one of no stride.
-	if (desc.usage & (RBTREND_BUFFER_USAGE_INDEX | RBTREND_BUFFER_USAGE_STORAGE)) {
-		crgpu_buffer_view_desc vd{};
-		vd.base.type                 = CR_STRUCT_TYPE_GPU_BUFFER_VIEW_DESC;
-		vd.parent_buffer             = part->store.buffer;
-		vd.offset_from_parent_buffer = 0;
-		vd.stride                    = (desc.usage & RBTREND_BUFFER_USAGE_INDEX) ? (uint64_t)desc.index_stride : 0;
-		vd.size                      = desc.size;
-		sr                           = crgpu_buffer_view_create(part->store.buffer, &vd, &part->view);
-		if (CR_FAILED(sr)) {
-			part->view = nullptr;
-			return rbtrend_fail_cr(out_error, sr, "a view of the buffer can't be created");
-		}
-	}
 
 	if (data) {
 		sr = rbtrend_buffer_store_write(&part->store, 0, desc.size, data);

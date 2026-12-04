@@ -3192,17 +3192,30 @@ static bool rbtrend_cmd_prepare_dispatch(
  * isn't the one already bound there. False if a slot holds no set, or one of
  * another layout. */
 /* What a vertex buffer slot holds, as the compile walks the list: a vertex
- * buffer, a transient span, or nothing. A span's view is made at the stride
- * of the first draw that reads it and kept for the draws after at that
- * stride. */
+ * buffer, a transient span, or nothing. Either is bound as a range of a
+ * Carrottus GPU buffer, whatever the stride a pipeline reads it at. */
 struct rbtrend_cmd_vertex_slot {
 	/* The copy of the buffer of the frame the list is compiled in. */
 	rbtrend_buffer_part *buffer;
 	bool has_span;
 	RBTREND_TRANSIENT_SPAN span;
-	crgpu_buffer_view span_view;
-	uint32_t span_view_stride;
 };
+
+/* The range of a Carrottus GPU buffer [held] is bound as: the whole copy of
+ * a buffer, or a span's bytes of its chunk. */
+static crgpu_vertex_buffer_binding rbtrend_cmd_vertex_binding(const rbtrend_cmd_vertex_slot &held) {
+	crgpu_vertex_buffer_binding binding{};
+	if (held.buffer) {
+		binding.buffer = held.buffer->store.buffer;
+		binding.offset = 0;
+		binding.size   = held.buffer->store.size;
+	} else {
+		binding.buffer = rbtrend_transient_span_buffer(&held.span);
+		binding.offset = held.span._offset;
+		binding.size   = held.span.size;
+	}
+	return binding;
+}
 
 /* The elements [draw] reads from a binding that steps per instance (if
  * [per_instance]) or per vertex: the first and how many, false where the
@@ -3234,15 +3247,15 @@ static bool rbtrend_cmd_draw_reads(const RBTREND_COMMAND &draw, bool per_instanc
 
 /* Before [draw]: every vertex buffer slot [pipeline] reads holds a buffer or
  * a span, what the draw is known to read of each lies inside it at the
- * binding's stride, and each is bound at that stride where [applied] says
- * the slot has something else. A Carrottus GPU vertex view carries its stride, so
- * the view is the buffer's for that stride (rbtrend_buffer_vertex_view) or
- * the span's. False, reported, if not. */
+ * binding's stride, and each is bound as its range where [applied] says the
+ * slot has another. Carrottus GPU takes the stride from the pipeline, so a
+ * range stays bound across pipelines of other strides. False, reported, if
+ * not. */
 static bool rbtrend_cmd_apply_vertex_buffers(
     rbtrend_command_list cmd_list,
     rbtrend_graphics_pipeline pipeline,
     rbtrend_cmd_vertex_slot *slots,
-    crgpu_buffer_view *applied,
+    crgpu_vertex_buffer_binding *applied,
     const RBTREND_COMMAND &draw) {
 	for (uint32_t slot = 0; slot < pipeline->desc._vertex_binding_count; ++slot) {
 		rbtrend_cmd_vertex_slot &held = slots[slot];
@@ -3263,27 +3276,11 @@ static bool rbtrend_cmd_apply_vertex_buffers(
 				return false;
 			}
 		}
-		crgpu_buffer_view view = nullptr;
-		CR_RESULT sr            = CR_SUCCESS;
-		if (held.buffer) {
-			sr = rbtrend_buffer_vertex_view(held.buffer, stride, &view);
-		} else if (held.span_view && held.span_view_stride == stride) {
-			view = held.span_view;
-		} else {
-			sr = rbtrend_transient_span_view(cmd_list->instance, &held.span, stride, &view);
-			if (!CR_FAILED(sr)) {
-				held.span_view        = view;
-				held.span_view_stride = stride;
-			}
-		}
-		if (CR_FAILED(sr)) {
-			rbtrend_cmd_report(cmd_list, rbtrend_result_from_cr(sr), "draw: a view of vertex buffer slot %u at a stride of %u can't be created: %s", slot, stride, cr_result_str(sr));
-			return false;
-		}
-		if (applied[slot] == view)
+		const crgpu_vertex_buffer_binding binding = rbtrend_cmd_vertex_binding(held);
+		if (applied[slot].buffer == binding.buffer && applied[slot].offset == binding.offset && applied[slot].size == binding.size)
 			continue;
-		crgpu_command_list_set_vertex_buffers(cmd_list->cmd_list, slot, 1, &view);
-		applied[slot] = view;
+		crgpu_command_list_set_vertex_buffers(cmd_list->cmd_list, slot, 1, &binding);
+		applied[slot] = binding;
 	}
 	return true;
 }
@@ -6373,7 +6370,7 @@ static bool rbtrend_cmd_particles_step(rbtrend_command_list cmd_list, const RBTR
  * that state before the pass), indexed for a mesh. False, reported,
  * at the first refusal. Throws std::bad_alloc. */
 static bool rbtrend_cmd_draw_particles(rbtrend_command_list cmd_list, const RBTREND_COMMAND &command, rbtrend_graphics_pipeline pipeline,
-                                      bool index_buffer_bound, rbtrend_cmd_vertex_slot *vertex_slots, crgpu_buffer_view *applied_vertex_views, rbtrend_binding_set *slot_sets,
+                                      bool index_buffer_bound, rbtrend_cmd_vertex_slot *vertex_slots, crgpu_vertex_buffer_binding *applied_vertex_views, rbtrend_binding_set *slot_sets,
                                       rbtrend_binding_set *applied_sets) {
 	rbtrend_particles particles = command._params._draw_particles._particles;
 	const char *who            = "DRAW_PARTICLES";
@@ -6912,9 +6909,9 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 	/* The stride of the buffer or transient span last put in each vertex
 	 * buffer slot; 0 for a slot nothing has been put in. */
 	rbtrend_cmd_vertex_slot vertex_slots[RBTREND_MAX_VERTEX_BINDINGS]{};
-	/* The view bound at each vertex buffer slot in the open pass for the
-	 * bound pipeline: a draw binds whatever differs. */
-	crgpu_buffer_view applied_vertex_views[RBTREND_MAX_VERTEX_BINDINGS]{};
+	/* The range bound at each vertex buffer slot in the open pass: a draw
+	 * binds whatever differs. */
+	crgpu_vertex_buffer_binding applied_vertex_views[RBTREND_MAX_VERTEX_BINDINGS]{};
 	/* Whether an index buffer or a transient index span has been set. */
 	bool index_buffer_bound = false;
 	/* The set SET_BINDING_SET last put in each slot, and the one actually
@@ -7000,7 +6997,9 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 					break;
 				}
 				rbtrend_buffer_part *part = rbtrend_buffer_part_of(p._index_buffer, cmd_list->compiled_frame);
-				crgpu_command_list_set_index_buffer(cmd, part->view);
+				// The width is the buffer's index_stride, checked at its creation.
+				const CRGPU_FORMAT format = p._index_buffer->desc.index_stride == RBTREND_INDEX_STRIDE_UINT16 ? CRGPU_FORMAT_R16_UINT : CRGPU_FORMAT_R32_UINT;
+				crgpu_command_list_set_index_buffer(cmd, part->store.buffer, 0, part->store.size, format);
 				index_buffer_bound = true;
 				rbtrend_cmd_use_store(cmd_list, &part->store);
 				break;
@@ -7029,14 +7028,9 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 					ok = false;
 					break;
 				}
-				crgpu_buffer_view view = nullptr;
-				CR_RESULT sr            = rbtrend_transient_span_view(cmd_list->instance, &p._span, p._index_size, &view);
-				if (CR_FAILED(sr)) {
-					rbtrend_cmd_report(cmd_list, rbtrend_result_from_cr(sr), "SET_TRANSIENT_INDEX_BUFFER: a view of the span can't be created: %s", cr_result_str(sr));
-					ok = false;
-					break;
-				}
-				crgpu_command_list_set_index_buffer(cmd, view);
+				// _index_size is 2 or 4: rbtrend_command_list_send refused any other.
+				crgpu_command_list_set_index_buffer(cmd, rbtrend_transient_span_buffer(&p._span), p._span._offset, p._span.size,
+				                                     p._index_size == 2 ? CRGPU_FORMAT_R16_UINT : CRGPU_FORMAT_R32_UINT);
 				index_buffer_bound = true;
 				break;
 			}
@@ -7272,8 +7266,8 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 				bound_pipeline = nullptr;
 				for (rbtrend_binding_set &applied : applied_sets)
 					applied = nullptr;
-				for (crgpu_buffer_view &applied : applied_vertex_views)
-					applied = nullptr;
+				for (crgpu_vertex_buffer_binding &applied : applied_vertex_views)
+					applied = {};
 				// Nor does a compute pipeline outlive the pass that follows it.
 				bound_compute_pipeline = nullptr;
 				break;

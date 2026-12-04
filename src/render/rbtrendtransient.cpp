@@ -4,33 +4,8 @@
 
 #include <new>
 
-// Destroys [chunk]'s views, which nothing reads any more.
-static void rbtrend_transient_chunk_destroy_views(rbtrend_transient_chunk *chunk) {
-	for (const rbtrend_transient_view &kept : chunk->views)
-		crgpu_buffer_view_destroy(kept.view);
-	chunk->views.clear();
-}
-
-// At a rewind of [chunk]'s frame, which nothing still reads: destroys the
-// views the turn that just ended didn't ask for, and marks the rest unused
-// for the next.
-static void rbtrend_transient_chunk_rewind_views(rbtrend_transient_chunk *chunk) {
-	size_t kept = 0;
-	for (size_t i = 0; i < chunk->views.size(); ++i) {
-		rbtrend_transient_view v = chunk->views[i];
-		if (!v.used) {
-			crgpu_buffer_view_destroy(v.view);
-			continue;
-		}
-		v.used                = false;
-		chunk->views[kept++] = v;
-	}
-	(void)chunk->views.resize(kept); // smaller: nothing to allocate
-}
-
 // Destroys [chunk] and everything it holds. The GPU has finished with it.
 static void rbtrend_transient_chunk_destroy(rbtrend_transient_chunk *chunk) {
-	rbtrend_transient_chunk_destroy_views(chunk);
 	if (chunk->mapped)
 		crgpu_buffer_unmap(chunk->buffer);
 	if (chunk->buffer)
@@ -101,7 +76,6 @@ void rbtrend_transient_arena_begin_frame(rbtrend_instance instance) {
 			rbtrend_transient_chunk_destroy(chunk);
 			continue;
 		}
-		rbtrend_transient_chunk_rewind_views(chunk);
 		chunk->write_offset  = 0;
 		frame.chunks[kept++] = chunk;
 	}
@@ -156,43 +130,6 @@ bool rbtrend_transient_span_valid(
 		return false;
 	}
 	return true;
-}
-
-CR_RESULT rbtrend_transient_span_view(
-    rbtrend_instance instance,
-    const RBTREND_TRANSIENT_SPAN *span,
-    uint64_t stride,
-    crgpu_buffer_view *out_view) {
-	(void)instance;
-	rbtrend_transient_chunk *chunk = (rbtrend_transient_chunk *)span->_chunk;
-	for (rbtrend_transient_view &kept : chunk->views) {
-		if (kept.offset == span->_offset && kept.stride == stride) {
-			kept.used = true;
-			*out_view = kept.view;
-			return CR_SUCCESS;
-		}
-	}
-	crgpu_buffer_view_desc vd{};
-	vd.base.type = CR_STRUCT_TYPE_GPU_BUFFER_VIEW_DESC;
-	vd.parent_buffer             = chunk->buffer;
-	vd.offset_from_parent_buffer = span->_offset;
-	vd.stride                    = stride;
-	// To the end of the chunk, not the span: a span at this offset next
-	// frame may be another size (a draw list's instances, as many as are
-	// visible), and the view reaches it too. Binding a vertex or index
-	// buffer reads only what the draw names.
-	vd.size                      = chunk->size - span->_offset;
-	crgpu_buffer_view view     = nullptr;
-	CR_RESULT sr                = crgpu_buffer_view_create(chunk->buffer, &vd, &view);
-	if (CR_FAILED(sr))
-		return sr;
-	// The push can only fail for want of memory.
-	if (chunk->views.push(rbtrend_transient_view{view, span->_offset, stride, chunk->size - span->_offset, true}) != EQ_SUCCESS) {
-		crgpu_buffer_view_destroy(view);
-		return CR_RESULT_OUT_OF_MEMORY;
-	}
-	*out_view = view;
-	return CR_SUCCESS;
 }
 
 /* rbtrend_transient_allocate, and rbtrend_transient_allocate_staging, which

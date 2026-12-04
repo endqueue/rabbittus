@@ -1066,22 +1066,11 @@ typedef struct rbtrend_swap_chain_t {
 	uint64_t generation{0};
 } rbtrend_swap_chain_t;
 
-/* One copy of a buffer: its store, and the views made of it. */
+/* One copy of a buffer: its store. A command list binds it as a range of
+ * the store's buffer, a vertex buffer at any stride and an index buffer at
+ * the width its desc states, with no view (card A84). */
 struct rbtrend_buffer_part {
 	rbtrend_buffer_store store{};
-	/* The index view of an INDEX buffer, at its index stride, or the
-	 * storage view of a STORAGE buffer; NULL for any other. */
-	crgpu_buffer_view view{nullptr};
-	/* A Carrottus GPU view of the whole copy for each stride a pipeline has read
-	 * it at, made by the first compile that binds it at that stride
-	 * (rbtrend_buffer_vertex_view): a Carrottus GPU vertex buffer view carries its
-	 * stride (D3D12's does), and the stride is the pipeline's. Usually one.
-	 * Destroyed with the buffer. */
-	struct stride_view {
-		uint32_t stride;
-		crgpu_buffer_view view;
-	};
-	std::vector<stride_view> vertex_views{};
 };
 
 typedef struct rbtrend_buffer_t {
@@ -1106,13 +1095,6 @@ typedef struct rbtrend_buffer_t {
 static inline rbtrend_buffer_part *rbtrend_buffer_part_of(rbtrend_buffer buffer, uint32_t frame) {
 	return &buffer->parts[buffer->part_count > 1 ? frame : 0];
 }
-
-/* The view of [part] at [stride], made the first time it is asked for.
- * CR_RESULT_OUT_OF_MEMORY, or Carrottus GPU's failure, with nothing made. */
-CR_RESULT rbtrend_buffer_vertex_view(
-    rbtrend_buffer_part *part,
-    uint32_t stride,
-    crgpu_buffer_view *out_view);
 
 typedef struct rbtrend_shader_t {
 	char *debug_name{nullptr};

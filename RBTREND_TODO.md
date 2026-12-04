@@ -5272,6 +5272,10 @@ instance; the draw list's and the commands' compile change, and
 `rabbittustests`' `test_frame_allocations` gains a case of a list whose
 count changes each frame. For the user: card it, or say go.
 
+**Resolved 2026-12-02 by item 70 (card A84):** Rend makes no view to
+bind a span any more; it binds the chunk's buffer at the span's offset,
+so no fix of this shape is needed.
+
 ### 52. Atmospheric scattering round a sphere (card L62, decided 2026-11-16)
 
 **Stage 4 decided 2026-11-17 with you (card A55), every question as
@@ -7589,12 +7593,20 @@ its own), its Debug ctests on the Fedora desktop:
   `rbtrend_buffer_write_after`). `rbtrend_grown_capacity`
   (`rbtrendcopies_internal.hpp`) is at least doubling, used by all three.
   Afterwards 0 of ours; rabbittus' Debug ctest 75 of 75.
-- **Open (card A84):** `rbtrend_transient_span_view` makes a Carrottus
-  view per (chunk, span offset, stride) and drops one unused at a
-  recycle. A render thread drawing spans at offsets it hasn't seen lately
-  makes views inside the frame (3 of ours, now and then, under load).
-  Decided 2026-12-02 with the user (card A84, a): a bind offset in
-  Carrottus GPU, drafted and approved first
-  (`carrottus/CRGPU_DEVICE_TODO.md`, "Vertex and index binds with an
-  offset"), then one view per chunk and stride here, the span's offset
-  passed at the bind.
+- **Done 2026-12-02 (card A84; built on Linux, the Fedora desktop):**
+  `rbtrend_transient_span_view` made a Carrottus view per (chunk, span
+  offset, stride) and dropped one unused at a recycle, so a render thread
+  drawing spans at offsets it hadn't seen lately made views inside the
+  frame (3 of ours, now and then, under load). Carrottus GPU now binds
+  vertex and index buffers by buffer, offset and size, with no view
+  (card S97, `carrottus/crgpu_vertex_index_bind_draft.h`), and Rend
+  makes no view to bind at all: a span binds its chunk's buffer at its
+  offset and size (`rbtrend_transient_span_buffer`), a buffer its whole
+  store, a vertex binding the same at every stride (the pipeline's), an
+  index buffer at the width its `index_stride` states (a transient
+  span's `_index_size`). Gone with them: the chunk's view table and its
+  recycling, a buffer part's views per stride, and the index or storage
+  view every INDEX and STORAGE buffer made at creation (the storage one
+  was read by nothing). The compile's "applied" check compares the bound
+  range, so a slot is bound again only when its buffer, offset or size
+  changes. `prompts/crgpu_vertex_index_bind_record.md` has the runs..
