@@ -630,3 +630,10 @@ hit), so the volume tests can't find one either. The approved header's
 sentence "a triangle with no area counts, as a segment or a point"
 becomes "a triangle with no area is never found, as it is never hit",
 with a test of it. No change to what a mesh BVH stores.
+
+## The sun's position (card A89, decided 2026-12-01 with you: as recommended)
+
+A draft of a solar position function (the sun's direction from a place on
+Earth, a date and a time with its UTC offset), pure maths over Rabbittus
+Math's own functions, with a golden file and NOAA's worked examples
+within 0.01 degrees. Approved as a draft before it is built (card X21).

@@ -7610,3 +7610,55 @@ its own), its Debug ctests on the Fedora desktop:
   was read by nothing). The compile's "applied" check compares the bound
   range, so a slot is bound again only when its buffer, offset or size
   changes. `prompts/crgpu_vertex_index_bind_record.md` has the runs..
+
+### 71. Clip planes on lit surfaces (card A85, decided 2026-12-01 with you: as recommended)
+
+Decided yes: a draft of Rend's additions (clip planes a lit surface's fragment discards against, beside the near plane), with its test; built before the caller's sections need it. Approved as a draft before it is built (card X21).
+
+### 72. Run-time shader packages in Metal source (card A86, decided 2026-12-01 with you: as recommended)
+
+Decided yes, after card S98's Carrottus format: a draft of a shader package whose Metal half is source the device compiles at run time (SPIR-V and DXIL need nothing new). Approved as a draft before it is built (card X21).
+
+### 73. A failed submission reported (card A87, decided 2026-12-01 with you: as recommended)
+
+Decided yes, after card S99: a draft for Rend to report a submission the GPU failed (a hang or fault in a caller's shader) to its caller, so the caller can stop using what faulted; tested. Approved as a draft before it is built (card X21).
+
+### 74. Shaders and pipelines made off the instance's caller (card A88, decided 2026-12-01 with you: as recommended)
+
+Decided yes, after card S100: a draft allowing shader modules and pipelines to be created on another thread than the one drawing, tested under TSan. Approved as a draft before it is built (card X21).
+
+### 75. The path tracer reads opacity, transmission and textures (card A90, decided 2026-12-01 with you: as recommended)
+
+Decided yes: a draft of its own; until it lands the tracer stays opaque and untextured, and a caller says so. Approved as a draft before it is built (card X21).
+
+### 76. The owed tests (T1 to T16) (card A91, decided 2026-12-01 with you: as recommended)
+
+Decided yes: sixteen tests of Rend commands and passes not yet covered, written by a Rend session (in `rabbittustests` where a GPU is needed) before a caller leans on them; the list is the card's. Approved as a draft before it is built (card X21).
+
+### 77. A directional light's cascades written as a screen-space mask (card A92, decided 2026-12-01 with you: as recommended)
+
+Decided yes: a draft of an appended command writing a directional light's shadow cascades into a screen-space mask a caller's own pass can read, tested against the lit shader's own shadow term. Approved as a draft before it is built (card X21).
+
+### 78. Lit shading as a versioned shader module (card A93, decided 2026-12-01 with you: as recommended)
+
+Decided a: a draft publishing Rend's lighting and material evaluation as a public Slang module at a version of its own, installed beside the headers, its exports snapshotted and checked by `check.sh` as `abi.txt` is, only added to. Approved as a draft before it is built (card X21).
+
+### 79. A traced shadow ray's offset growing with distance (card A94, decided 2026-12-01 with you: a)
+
+Decided yes: a draft of an appended command, the shadow mask's fields
+plus a normal offset per unit of distance (0 giving the old result bit
+for bit), so a caller whose depth comes from coarser geometry than its
+acceleration structures, or with a deep depth range, neither
+self-shadows far surfaces nor leaks light near. Additions only against
+`abi.txt`. Approved as a draft before it is built (card X21).
+
+### 80. Rend's commands' pipelines made ahead of first use, from any thread (card A95, decided 2026-12-01 with you: a)
+
+Decided yes, after item 74 (card A88): a draft of
+`rbtrend_instance_prepare_command()` with a based
+`RBTREND_COMMAND_PREPARE_DESC`, making a command's pipelines (bloom,
+blur, outline, tone map, ambient occlusion, the sky's, the shadow mask)
+for a target format ahead of the first compile that meets it, from any
+thread, only when the caller asks (nothing made by default). Compared:
+Hazel's `SceneRenderer::Init()`. Approved as a draft before it is built.
+
