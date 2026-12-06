@@ -60,10 +60,10 @@ extern "C" {
  *     scale by `em_size` straight into layout space.
  *
  * @par Not built yet
- * (RBTTEXT_TODO.md) Variable font axes, a caller-set script per run, tab
- * stops, hit-testing and caret calls, ellipsis truncation, LFF and SHX
- * single-stroke fonts, an atlas that evicts. Each is a new call or a struct
- * chained onto a desc; none changes what today's calls produce.
+ * (RBTTEXT_TODO.md) A caller-set script per run, tab stops, hit-testing
+ * and caret calls, ellipsis truncation, an atlas that evicts. Each is a new
+ * call or a struct chained onto a desc; none changes what today's calls
+ * produce.
  *
  * @par Threads
  * rbtcore.h's rule ("Threads"): a layout and an atlas are each used by one
