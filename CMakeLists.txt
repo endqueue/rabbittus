@@ -1111,7 +1111,8 @@ if (RABBITTUS_BUILD_TESTS)
             tools/rbtrend_reflect/rbtrend_reflect_write.cpp)
     target_include_directories(rbtrendreflect_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/render
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/rbtrend_reflect ${RABBITTUS_SHADER_INC_DIR})
-    target_link_libraries(rbtrendreflect_tests PRIVATE rabbittus spirv-cross-core)
+    # eqstd: the internal headers it reads hold eqstd arrays (rabbittus links it PRIVATE).
+    target_link_libraries(rbtrendreflect_tests PRIVATE rabbittus spirv-cross-core eqstd)
     add_test(NAME rbtrendreflect_tests COMMAND rbtrendreflect_tests)
     # The shadow vertex shader's reflection JSON, embedded: a shader whose
     # SPIR-V drops inputs it declares, for the tests of card A51's half.

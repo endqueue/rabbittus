@@ -5380,6 +5380,36 @@ to idle: the tables 1.10 ms; the sky-view and its copy 0.24 to 0.26 ms;
 with the aerial volume (32 x 32 x 32, a step a slice) 0.94 ms; the
 environment's fill from it 4.2 ms (LIT_SKY's own fill's cost).
 
+**Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5: Iris Xe, RTX
+A2000, WARP; MSVC 19.51, Vulkan SDK 1.4.363.0; `../prompts/latran_24_atmospheres_windows.md`,
+its Progress), stages 2 to 4, the fog's two stages, the clouds' first and
+the particles, D3D12 and Vulkan for the first time. Rend's passes and
+shaders compiled to DXIL and SPIR-V as written. Found and fixed: Carrottus
+D3D12's 3D views saw one slice (the fog grid, fog volumes and 3D compute
+drew past nothing); the particles' counts copied twice into one slot in a
+list (a race the Iris Xe drew wrong; now once a list); Intel's Vulkan
+driver reading the shell shader's push-constant light arrays as zeroes
+(read element by element now); `rbtrend_lit_scene_set_atmosphere`'s
+local `std::vector`, an allocation a call in MSVC's Debug (eqstd now).
+Then every rabbittustests test passes on every adapter: D3D12 under the
+debug layer on the three (its messages cards S108's [527] and A100's [820]),
+Vulkan under validation, synchronization validation and GPU-assisted
+validation on the two GPUs (20 performance warnings a run, card A101). Under
+GPU-assisted validation alone the Iris Xe's aerial volume reads darker
+((3, 5, 8) against (5, 9, 17); `test_atmosphere_infinite_far` and
+`test_clouds_air_in_front`), with no GPU-AV finding: owed a look, as
+WARP's runs under GBV were. The figures are the Mac's (as re-recorded
+after stage 2's ground fix and A64) on the A2000 over both APIs: the
+sky's zenith (37, 78, 183), horizon (55, 66, 72) and sunset (124, 22,
+2); the sun through the air (0.889, 0.758, 0.588) against Math's (0.887,
+0.757, 0.587); the aerial test's white at 8 km (75, 62, 46), its
+transmittance 0.844 against Math's 0.847; `test_atmosphere_shell_inside` 0.158% (0.169%); the crossing's worst
+row 0.67% on the Iris Xe over Vulkan, 0.70% on the A2000; the aerial
+volume's channels and the fog against Math within their bounds on every
+adapter. Three bounds now the API's, not one GPU's (rabbittustests'
+draft): the 3D texture's trilinear read 3 x 2^-8, a level across
+projections. The measurements: the record's Work 7.
+
 **Stage 4 amended by the third critique round, 2026-11-17 (the draft's
 version 9, approval kept):**
 - A shell's lights are `DIRECTIONAL` or `DIRECTIONAL_PLACED` (item 58)

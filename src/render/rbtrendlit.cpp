@@ -3693,6 +3693,9 @@ inline rbtrend_two rbtrend_add(rbtrend_two a, double b) {
 }
 } // namespace
 
+// C++ linkage inside the file's extern "C" block: it returns a glm type,
+// which a C-linkage function can't (MSVC's C4190).
+extern "C++" {
 static glm::vec2 rbtrend_anchored_offset(const glm::mat4 &matrix, const RbtDVec3 &o, uint32_t map_size) {
 	const double half = (double)map_size * 0.5;
 	const double neg[3] = {-o.x, -o.y, -o.z};
@@ -3715,6 +3718,7 @@ static glm::vec2 rbtrend_anchored_offset(const glm::mat4 &matrix, const RbtDVec3
 	}
 	return offset;
 }
+} // extern "C++"
 
 RBT_RESULT rbtrend_lit_fit_cascades(const RBTREND_LIT_CASCADE_FIT *fit, RBTREND_LIT_SHADOW_MAPS *out_maps, RBTREND_ERROR *out_error) {
 	rbtrend_error_clear(out_error);
@@ -4078,7 +4082,7 @@ void rbtrend_exposure_destroy(rbtrend_exposure exposure) {
 // read whole as an array and layer 0 alone. False, with everything made
 // destroyed, if any part can't be made.
 static bool rbtrend_lit_atmosphere_array(rbtrend_instance instance, const uint32_t size[3], rbtrend_texture2d *out_texture,
-                                        std::vector<rbtrend_texture_view> *out_targets, rbtrend_texture_view *out_array, rbtrend_texture_view *out_first) {
+                                        eq::array<rbtrend_texture_view> *out_targets, rbtrend_texture_view *out_array, rbtrend_texture_view *out_first) {
 	RBTREND_TEXTURE2D_DESC desc{};
 	desc.base         = rbt_struct_base(RBT_STRUCT_TYPE_REND_TEXTURE2D_DESC);
 	desc.width        = size[0];
@@ -4092,10 +4096,8 @@ static bool rbtrend_lit_atmosphere_array(rbtrend_instance instance, const uint32
 	(void)rbtrend_texture2d_create(instance, &desc, &texture, nullptr);
 	if (!texture)
 		return false;
-	std::vector<rbtrend_texture_view> targets;
-	try {
-		targets.resize(size[2], nullptr);
-	} catch (...) {
+	eq::array<rbtrend_texture_view> targets;
+	if (targets.resize(size[2]) != EQ_SUCCESS) { // each a null view
 		rbtrend_texture2d_destroy(texture);
 		return false;
 	}
@@ -4130,7 +4132,7 @@ static bool rbtrend_lit_atmosphere_array(rbtrend_instance instance, const uint32
 	*out_texture = texture;
 	*out_array   = array;
 	*out_first   = first;
-	out_targets->swap(targets);
+	*out_targets = std::move(targets);
 	return true;
 }
 
@@ -4241,7 +4243,10 @@ RBT_RESULT rbtrend_lit_scene_set_atmosphere(rbtrend_lit_scene scene, const RBTRE
 	rbtrend_texture2d tables           = nullptr;
 	rbtrend_texture_view tables_view   = nullptr;
 	rbtrend_texture_view first_view    = nullptr;
-	std::vector<rbtrend_texture_view> targets;
+	// eqstd's, which allocates nothing until it grows: a call that makes no
+	// new array allocates nothing (MSVC's Debug std::vector allocated its
+	// iterator proxy at construction, once a call).
+	eq::array<rbtrend_texture_view> targets;
 	rbtrend_material material = scene->atmosphere_material;
 	bool ok                   = true;
 	if (!material) {
@@ -4271,7 +4276,7 @@ RBT_RESULT rbtrend_lit_scene_set_atmosphere(rbtrend_lit_scene scene, const RBTRE
 		rbtrend_texture_view_destroy(scene->sky_view_view);
 		rbtrend_texture2d_destroy(scene->atmosphere_tables);
 		scene->atmosphere_tables = tables;
-		scene->atmosphere_targets.swap(targets);
+		scene->atmosphere_targets = std::move(targets);
 		scene->atmosphere_tables_view = tables_view;
 		scene->sky_view_view          = first_view;
 		memcpy(scene->atmosphere_array_size, size, sizeof(size));

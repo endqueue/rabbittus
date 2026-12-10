@@ -61,8 +61,9 @@
  * next: a clear (a step with `_clear`, and a system's first step ever),
  * the simulation (each alive particle aged, killed, or moved and appended
  * to this step's alive list), the spawn (dead slots taken), the arguments
- * (next step's simulation and this step's draw, from the alive count, and
- * the count copied for rbtrend_particles_get_alive_count()), and for a
+ * (next step's simulation and this step's draw, from the alive count; the
+ * count of the system's last step in a list is copied once, after the
+ * list's last command, for rbtrend_particles_get_alive_count()), and for a
  * sorted effect a radix sort of a 16-bit key of each particle's distance
  * from the eye (four passes of 4 bits, each a count, a scan and a scatter),
  * back to front, stable. Its scene gives the eye and the view-projection

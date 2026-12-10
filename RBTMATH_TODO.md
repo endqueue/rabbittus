@@ -288,6 +288,20 @@ six calls in its `ZEROES_SUCCEED`: a count of 0 is OK with any pointers).
   Mac owes a run confirming it there (its `7d88a849` was over other rays;
   every other record resting on the medium, Rend's and the caller's,
   reads the library, not this test's rays).
+- **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, MSVC 19.51;
+  `../prompts/latran_24_atmospheres_windows.md`, its Progress): MSVC's
+  `__forceinline` branch compiled, no C4714. Every bits test gives the
+  Mac's records exactly (`rbtmathfunctions_bits_tests`' 29,
+  `rbtmathnoise_bits_tests`' 88, the fog's and the clouds'), with and
+  without flushed subnormals (MSVC's `_MCW_DN` and the MXCSR flush
+  controls compiled for the first time). `rbtmathmedium_tests`' CRC was
+  **9d1b03c8**, not 7d88a849: not the medium's bits but the test's rays,
+  made in float (`q * 13000.0f - 6500.0f`) in a test not built without
+  contraction, which clang on arm64 fused into an fma. A scratch program
+  over the Release library made the same rays both ways: plain
+  `9d1b03c8`, with `fmaf` `7d88a849`: Fedora's finding above, made
+  independently; the no-contraction build is Fedora's fix.
+  The march's and the benches' times: the record's Work 7.
 
 ## Cloud density (card A57, decided 2026-11-17)
 

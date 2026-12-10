@@ -14,6 +14,7 @@
 #include "../rbtstale.hpp"
 
 #include <cstdint>
+#include <eqstd.hpp>
 #include <vector>
 
 /* ---- The shaders' blocks ----------------------------------------------- */
@@ -812,7 +813,7 @@ typedef struct rbtrend_lit_scene_t {
 	 * LIT_ATMOSPHERE and fills write, made with the first atmosphere. */
 	RBTREND_LIT_ATMOSPHERE atmosphere{};
 	rbtrend_texture2d atmosphere_tables{nullptr};
-	std::vector<rbtrend_texture_view> atmosphere_targets{};
+	eq::array<rbtrend_texture_view> atmosphere_targets{};
 	rbtrend_texture_view atmosphere_tables_view{nullptr};
 	rbtrend_texture_view sky_view_view{nullptr};
 	rbtrend_material atmosphere_material{nullptr};

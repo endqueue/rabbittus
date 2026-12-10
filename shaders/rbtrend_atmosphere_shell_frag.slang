@@ -124,8 +124,15 @@ FragmentOut rbtrend_atmosphere_shell_frag(float4 frag_coord : SV_Position) {
     uint steps    = uint(max(floor(least + (most - least) * saturate(end / longest)), 1.0));
     float2 tsize  = u_shell_medium.sizes.xy;
 
+    // The lights copied out of the push constants element by element, not
+    // passed as the block's arrays: Intel's Vulkan driver on the Iris Xe
+    // read the arrays loaded whole from push-constant storage as zeroes,
+    // so the march added no light (2026-11-29; D3D12 on the same GPU, and
+    // NVIDIA's Vulkan driver, read them right).
+    float4 light_directions[2]   = {params.light_direction[0], params.light_direction[1]};
+    float4 light_illuminances[2] = {params.light_illuminance[0], params.light_illuminance[1]};
     AtmosphereMarch march = atmosphere_march(m, shell_transmittance, environment_sampler, shell_scattering, environment_sampler, tsize,
-                                             u_shell_medium.more_sizes.x, params.light_direction, params.light_illuminance, origin, d, 0.0, end,
+                                             u_shell_medium.more_sizes.x, light_directions, light_illuminances, origin, d, 0.0, end,
                                              steps, true);
     float3 light         = march.light;
     float3 transmittance = march.transmittance;
@@ -134,11 +141,11 @@ FragmentOut rbtrend_atmosphere_shell_frag(float4 frag_coord : SV_Position) {
         // (rbtrend_atmosphere_model's ground_transmittance).
         float3 n = normalize(origin + d * end);
         for (uint k = 0u; k < 2u; ++k) {
-            if (params.light_direction[k].w < 0.5)
+            if (light_directions[k].w < 0.5)
                 continue;
-            float3 sun = params.light_direction[k].xyz;
+            float3 sun = light_directions[k].xyz;
             float3 lit = ground_transmittance(m, shell_transmittance, environment_sampler, tsize, n, sun);
-            light += transmittance * params.light_illuminance[k].rgb * lit * saturate(dot(n, sun)) * m.ground_albedo / PI;
+            light += transmittance * light_illuminances[k].rgb * lit * saturate(dot(n, sun)) * m.ground_albedo / PI;
         }
         transmittance = float3(0.0);
     }
