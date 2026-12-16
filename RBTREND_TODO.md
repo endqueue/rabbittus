@@ -5381,8 +5381,8 @@ with the aerial volume (32 x 32 x 32, a step a slice) 0.94 ms; the
 environment's fill from it 4.2 ms (LIT_SKY's own fill's cost).
 
 **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5: Iris Xe, RTX
-A2000, WARP; MSVC 19.51, Vulkan SDK 1.4.363.0; `../prompts/latran_24_atmospheres_windows.md`,
-its Progress), stages 2 to 4, the fog's two stages, the clouds' first and
+A2000, WARP; MSVC 19.51, Vulkan SDK 1.4.363.0; the meta repo's Windows
+port pass of 2026-11-29, its record named in `DECISIONS.md`'s S108 entry), stages 2 to 4, the fog's two stages, the clouds' first and
 the particles, D3D12 and Vulkan for the first time. Rend's passes and
 shaders compiled to DXIL and SPIR-V as written. Found and fixed: Carrottus
 D3D12's 3D views saw one slice (the fog grid, fog volumes and 3D compute
@@ -7692,3 +7692,35 @@ for a target format ahead of the first compile that meets it, from any
 thread, only when the caller asks (nothing made by default). Compared:
 Hazel's `SceneRenderer::Init()`. Approved as a draft before it is built.
 
+
+## A pass's viewport and scissor (card S110, decided 2026-12-16 with the user: a)
+
+Beside Carrottus GPU's rule (a draw reads the viewport and scissor set
+since its pass began: `../carrottus/CRGPU_DEVICE_TODO.md`, the same
+heading), `rbtrend_command_list_send()` refuses a draw, DRAW_BATCH
+included, in a pass with no viewport or no scissor set since
+BEGIN_RENDERING: one flag per pass, BEGIN_RENDER_PASS setting both, the
+refusal a result and `RBTREND_ERROR` naming the command's index, nothing
+sent. BEGIN_RENDERING's and DRAW_BATCH's comments in `rbtrendcommands.h`
+say so. Owed: a draft (tier 1, a new refusal and its result), then the
+build with a test seen failing first on every backend, Metal included.
+
+## A render target's clear value (card A100, decided 2026-12-16 with the user: c)
+
+`rbtrend_texture2d_create()` leaves Carrottus GPU's `clear_value` zeroed and
+`RBTREND_TEXTURE2D_DESC` has no field for one, so a target cleared to
+anything but (0, 0, 0, 0) is D3D12's slow clear and its [820] (96 a run in
+rabbittustests, hundreds a run in a caller's draw tests). Owed: a draft
+(tier 1) of a clear value chained on `RBTREND_TEXTURE2D_DESC`'s struct base,
+handed to Carrottus GPU, none chained meaning none (Carrottus's half,
+`../carrottus/CRGPU_DEVICE_TODO.md`, the same heading); then rabbittustests'
+layered targets naming theirs, silent at a Windows pass (X65).
+
+## World-unit dashes (card A96, decided 2026-12-16 with the user: a′)
+
+`RBTREND_BATCH_UNIT` gains a world unit for a world-space line's dash
+lengths (and optionally widths), laid out along its world length, so a
+perspective view's dashes keep their model length. Drafted (tier 1,
+beside `rbtrendbatch.h`) when its caller's next rendering draft is revised,
+and approved before that caller's build (the meta repo's `DECISIONS.md`,
+A96); the caller's stand-in meanwhile.

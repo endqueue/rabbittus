@@ -491,3 +491,23 @@ the same text, paid only by right-to-left runs, revisited if a host's
 profile shows it. Filed upstream: an allocator hook or an object reset
 for new text (option c). No global state brought into Rabbittus (b), and
 no Unicode bidi algorithm of our own (d).
+
+## Proposed by a caller (cards A97 to A99, decided 2026-12-16 with the user)
+
+Each a draft beside `rbttext.h` (tier 1) when its trigger comes, as the meta
+repo's `DECISIONS.md` sets it.
+- **Caret and hit testing** (A97, a): grapheme cluster boundaries, the
+  caret for a byte offset (both carets at a bidi boundary), the offset
+  under a point, a range's rectangles, visual left and right. Drafted
+  before the first caller's editor only if its derivation of the caret
+  from the glyphs' source ranges and boxes fails its test; otherwise when
+  a second caller needs it.
+- **An atlas that evicts** (A98, a): `rbttext.h`'s "nothing is evicted"
+  replaced by pages freed least recently used, or a reset per page.
+  Drafted after a caller counts the pages for 10,000 CJK labels, its
+  priority and shape set by that count.
+- **Caps on a face** (A99, a): a face desc's limits (bytes, glyphs,
+  tables, axes, a collection's faces, an LFF file's points with its
+  references), a hostile font refused before HarfBuzz reads it. Drafted,
+  approved and built before a caller loads fonts from documents; the
+  caller's prefilter until then.

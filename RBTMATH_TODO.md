@@ -289,7 +289,7 @@ six calls in its `ZEROES_SUCCEED`: a count of 0 is OK with any pointers).
   every other record resting on the medium, Rend's and the caller's,
   reads the library, not this test's rays).
 - **Built on Windows 2026-11-29** (the ThinkPad P1 Gen 5, MSVC 19.51;
-  `../prompts/latran_24_atmospheres_windows.md`, its Progress): MSVC's
+  the meta repo's Windows port pass of 2026-11-29 (its record named in `DECISIONS.md`'s S108 and S109 entries)): MSVC's
   `__forceinline` branch compiled, no C4714. Every bits test gives the
   Mac's records exactly (`rbtmathfunctions_bits_tests`' 29,
   `rbtmathnoise_bits_tests`' 88, the fog's and the clouds'), with and
