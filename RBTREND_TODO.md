@@ -7629,7 +7629,7 @@ its own), its Debug ctests on the Fedora desktop:
   drawing spans at offsets it hadn't seen lately made views inside the
   frame (3 of ours, now and then, under load). Carrottus GPU now binds
   vertex and index buffers by buffer, offset and size, with no view
-  (card S97, `carrottus/crgpu_vertex_index_bind_draft.h`), and Rend
+  (card S97, `carrottus/drafts/built/crgpu_vertex_index_bind_draft.h`), and Rend
   makes no view to bind at all: a span binds its chunk's buffer at its
   offset and size (`rbtrend_transient_span_buffer`), a buffer its whole
   store, a vertex binding the same at every stride (the pipeline's), an
