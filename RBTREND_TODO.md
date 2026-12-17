@@ -7704,6 +7704,13 @@ refusal a result and `RBTREND_ERROR` naming the command's index, nothing
 sent. BEGIN_RENDERING's and DRAW_BATCH's comments in `rbtrendcommands.h`
 say so. Owed: a draft (tier 1, a new refusal and its result), then the
 build with a test seen failing first on every backend, Metal included.
+Draft: `rbtrend_pass_viewport_scissor_draft.h`, version 5, drafted, for approval (card A102; record `../prompts/owed_drafts_04_s110r_record.md`).
+**Approved by you 2026-12-17**, version 5 as written (card A102), its
+questions answered as recommended (the record's "For the user"), built
+after Carrottus' rule (S114). SHA-256 with carriage returns removed
+(card X23):
+`1dc505529bbd4f31d97fda354b6f29a086c09f17982f73ab5777ab8f578d71df`.
+Every session building it checks this first and stops on a mismatch.
 
 ## A render target's clear value (card A100, decided 2026-12-16 with the user: c)
 
@@ -7715,6 +7722,13 @@ rabbittustests, hundreds a run in a caller's draw tests). Owed: a draft
 handed to Carrottus GPU, none chained meaning none (Carrottus's half,
 `../carrottus/CRGPU_DEVICE_TODO.md`, the same heading); then rabbittustests'
 layered targets naming theirs, silent at a Windows pass (X65).
+Draft: `rbtrend_clear_value_draft.h`, version 5, drafted, for approval (card A103; record `../prompts/owed_drafts_08_a100r_record.md`).
+**Approved by you 2026-12-17**, version 5 as written (card A103), its
+questions answered as recommended (the record's "For the user"), built
+with Carrottus' half (S118). SHA-256 with carriage returns removed (card
+X23):
+`f12a29897b0858f9cd0c13cd538d502d5548e43b86c604e366cee99299b77428`.
+Every session building it checks this first and stops on a mismatch.
 
 ## World-unit dashes (card A96, decided 2026-12-16 with the user: a′)
 
@@ -7724,3 +7738,5 @@ perspective view's dashes keep their model length. Drafted (tier 1,
 beside `rbtrendbatch.h`) when its caller's next rendering draft is revised,
 and approved before that caller's build (the meta repo's `DECISIONS.md`,
 A96); the caller's stand-in meanwhile.
+Draft owed on its trigger: with its caller's next rendering draft revision
+(not in `prompts/owed_drafts.steps`).

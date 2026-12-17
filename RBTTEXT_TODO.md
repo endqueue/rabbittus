@@ -502,12 +502,23 @@ repo's `DECISIONS.md` sets it.
   before the first caller's editor only if its derivation of the caret
   from the glyphs' source ranges and boxes fails its test; otherwise when
   a second caller needs it.
+  Draft owed on its trigger: only if that caller's caret test fails, above
+  (not in `prompts/owed_drafts.steps`).
 - **An atlas that evicts** (A98, a): `rbttext.h`'s "nothing is evicted"
   replaced by pages freed least recently used, or a reset per page.
   Drafted after a caller counts the pages for 10,000 CJK labels, its
   priority and shape set by that count.
+  Draft owed on its trigger: after that page count (not in
+  `prompts/owed_drafts.steps`).
 - **Caps on a face** (A99, a): a face desc's limits (bytes, glyphs,
   tables, axes, a collection's faces, an LFF file's points with its
   references), a hostile font refused before HarfBuzz reads it. Drafted,
   approved and built before a caller loads fonts from documents; the
   caller's prefilter until then.
+  Draft: `rbttext_face_caps_draft.h`, version 5, drafted, for approval
+  (card A104; the workspace's `prompts/owed_drafts_09_a99_record.md`).
+  **Approved by you 2026-12-17**, version 5 as written (card A104), its
+  questions answered as recommended (the record's "For the user").
+  SHA-256 with carriage returns removed (card X23):
+  `ffc8bebad6c192913d0ca8ea275b8051ab3dd58e76ee3993ac1b4debebb235a6`.
+  Every session building it checks this first and stops on a mismatch.

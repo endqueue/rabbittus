@@ -241,11 +241,12 @@ The rules are CONVENTIONS.md's ("Performance and data-oriented design",
 - A choice Carrottus GPU leaves open is either a rendering matter, made in Rend
   explicitly, or one Rend takes from its own caller through a desc. It is never
   pushed back down into Carrottus as a default and never left implicit.
-- Carrottus GPU's plan for hardware without dynamic rendering is a caller-owned
-  `crgpu_framebuffer` (`carrottus/CLAUDE.md`; designed, not built). When it is
-  built, Rend is that owner: `rbtrend_framebuffer` would hold and cache it, so the
-  rest of Rend makes one begin/end call either way. Nothing in Rend does this
-  yet.
+- Carrottus GPU's path for devices without dynamic rendering is two
+  caller-owned objects, a render-pass layout and a framebuffer, required only
+  on such a device (card S78, decided 2026-11-30: `carrottus/CLAUDE.md`; not
+  drafted or built yet). Rend is their owner: its render graph creates them
+  when it compiles and rebuilds them on a resize, so the rest of Rend makes
+  one begin/end call either way. Nothing in Rend does this yet.
 - Picking is not Rend's job. GPU pick-ID buffers were removed on purpose.
 - `rbtrendbuffers.h` is one `rbtrend_buffer` for every use (card A14): a usage
   mask, `RBTREND_BUFFER_WRITES`, and per-frame copies in place of buffer sets.
