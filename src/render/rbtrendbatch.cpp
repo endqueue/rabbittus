@@ -311,6 +311,9 @@ bool rbtrend_batch_expand(rbtrend_command_list cmd_list, rbtrend_batch batch) {
 		rbtrend_cmd_report(cmd_list, RBT_RESULT_INVALID_ARGUMENT, "DRAW_BATCH with a batch not begun this frame");
 		return false;
 	}
+	// Whatever it holds, so the refusal doesn't hang on what a frame draws.
+	if (!rbtrend_pass_view_check(cmd_list, RBTREND_COMMAND_DRAW_BATCH))
+		return false;
 	if (batch->count == 0)
 		return true;
 	const uint32_t mode = batch->frame.depth == RBTREND_BATCH_DEPTH_TESTED ? 1 : batch->frame.depth == RBTREND_BATCH_DEPTH_TESTED_REVERSED ? 2 : 0;

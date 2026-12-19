@@ -7711,6 +7711,23 @@ after Carrottus' rule (S114). SHA-256 with carriage returns removed
 (card X23):
 `1dc505529bbd4f31d97fda354b6f29a086c09f17982f73ab5777ab8f578d71df`.
 Every session building it checks this first and stops on a mismatch.
+**Built on the Fedora desktop 2026-12-17** (the workspace's
+`prompts/owed_builds_05_s110r_record.md`): `rbtrendcommands.h`'s text as
+the draft gives it; `pass_view` on the list (a byte in its padding),
+`rbtrend_pass_view_check()` and `rbtrend_draw_command_name()` in
+`rbtrend_internal.hpp`, the check after each draw's own checks in the
+send and in DRAW_LIST's and DRAW_BATCH's expansions. No ABI change. **A
+behaviour break before 1.0** (Q2 a): a recording that compiled before, a
+draw in a BEGIN_RENDERING pass with no SET_VIEWPORTS or SET_SCISSOR_RECTS
+of its own, now fails its compile; every caller in the workspace was read
+and its suites run on it, none broken (the record lists them). -Wswitch can't see `RBTREND_COMMAND_TYPE` (a `uint32_t`), so a
+`static_assert` on the last command makes a new one be placed in the
+table. Tests: the GPU tests' `test_pass_viewport_scissor` and
+`test_pass_viewport_scissor_draws`, seen failing first on Vulkan (RADV and
+llvmpipe), then passing. **Not verified yet:** both on Metal (the Mac's
+port pass: run against 97a2b0b first to see them fail there, then on the
+build) and D3D12 (a Windows run at the user's call).
+Draft: `drafts/built/rbtrend_pass_viewport_scissor_draft.h`.
 
 ## A render target's clear value (card A100, decided 2026-12-16 with the user: c)
 
@@ -7729,6 +7746,25 @@ with Carrottus' half (S118). SHA-256 with carriage returns removed (card
 X23):
 `f12a29897b0858f9cd0c13cd538d502d5548e43b86c604e366cee99299b77428`.
 Every session building it checks this first and stops on a mismatch.
+**Built on the Fedora desktop 2026-12-18** (the owed builds chain's step
+08; record `../prompts/owed_builds_08_a100_record.md`), with Carrottus'
+half (S118): RBTREND_TEXTURE_CLEAR_VALUE (5062) chained once on
+RBTREND_TEXTURE2D_DESC, refused on a texture that is no target, its
+members checked by the format, handed to Carrottus GPU in the texture's
+format and kept across a resize; Rend's own cubes (0) and layered neutral
+arrays (their texels) chained. rabbittustests: test_texture_clear_value_refused
+and _handed (seen failing first, then passing on RADV and llvmpipe),
+test_struct_bases' new message, and the suite's targets chaining the one
+value each is cleared to where that is certain (the record lists them).
+Additions only in `abi.txt`. The draft moved to
+`drafts/built/rbtrend_clear_value_draft.h`. **Not verified yet:**
+- D3D12 (a Windows pass at your call, X65, with Carrottus' half): the
+  suite's printed [ 820 ] / [ 821 ] lines counted under each test's name,
+  expected none where a value is named; any left is a target still
+  unnamed, named in that pass's record. The 96 [820]s of 2026-11-29 are
+  expected gone with the neutral arrays chained (inference).
+- Metal (the Mac's pass): the two new tests and test_struct_bases' message;
+  the depth read through `texture_only_frag` from a D32 texture.
 
 ## World-unit dashes (card A96, decided 2026-12-16 with the user: a′)
 
@@ -7740,3 +7776,23 @@ and approved before that caller's build (the meta repo's `DECISIONS.md`,
 A96); the caller's stand-in meanwhile.
 Draft owed on its trigger: with its caller's next rendering draft revision
 (not in `prompts/owed_drafts.steps`).
+
+## Two copies into the same bytes, ordered (card S109, Carrottus' half)
+
+Carrottus GPU orders two copies into the same bytes only by a COPY_DEST to
+COPY_DEST entry between them, unless the caller waited for the first
+(`crgpu_command_list_pipeline_barrier()`; `copy_buffer()`'s "ordering the
+copy within the command list" withdrawn). Rend's two sites that relied on
+the old order, changed 2026-12-18 on the Fedora desktop (the owed builds
+chain's step 07, `../prompts/owed_builds_07_s109_record.md`):
+- `rbtrend_cmd_record_uploads()`: a ONCE store's uploads (initial data, a
+  pool block's writes) may overlap; an entry is recorded before an upload
+  that overlaps one since the last entry, and only then. Tested by
+  rabbittustests' `test_buffer_writes()` (a pool range freed and taken
+  again before a submit), seen failing first under synchronization
+  validation on RADV without the entry.
+- A BLAS's compacted size, copied into its READBACK `size_readback` at each
+  build: an entry before each copy. No test builds one BLAS twice unwaited.
+Run on RADV and llvmpipe (Vulkan). **Not verified yet:** D3D12 (where the
+entry becomes a real COPY to COPY barrier; a Windows pass at your call) and
+Metal (the Mac's pass).

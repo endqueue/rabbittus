@@ -213,10 +213,12 @@
  * This too is the rule for every Rend header. A desc, and each of the lit
  * scene's settings, starts with an RBT_STRUCT_BASE named `base`
  * (rbtcore.h, "Struct bases"): the caller sets `base.type` to the struct's
- * own RBT_STRUCT_TYPE_REND_* and `base.next` to NULL, since nothing
- * chains onto any of them yet. A call given a wrong type or a chained
- * struct refuses it with RBT_RESULT_STRUCT_WRONG_TYPE or
- * RBT_RESULT_STRUCT_UNKNOWN_IN_CHAIN; a command checked at a compile is
+ * own RBT_STRUCT_TYPE_REND_* and `base.next` to NULL, or to the first of
+ * the structs its comment says may be chained on. A call given a wrong
+ * type, a chained struct its comment doesn't name, or one type twice
+ * refuses it with RBT_RESULT_STRUCT_WRONG_TYPE,
+ * RBT_RESULT_STRUCT_UNKNOWN_IN_CHAIN or
+ * RBT_RESULT_STRUCT_DUPLICATE_IN_CHAIN; a command checked at a compile is
  * reported by that compile. A get_ call that hands a
  * desc or settings back writes the whole struct, `base` included: its own
  * type and no chain, so the caller sets nothing first. Every other struct

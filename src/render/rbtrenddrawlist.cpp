@@ -108,6 +108,9 @@ bool rbtrend_draw_list_expand(rbtrend_command_list cmd_list, rbtrend_draw_list l
 			}
 		}
 	}
+	// Whatever it holds, so the refusal doesn't hang on what a frame draws.
+	if (!rbtrend_pass_view_check(cmd_list, RBTREND_COMMAND_DRAW_LIST))
+		return false;
 	if (list->batches.empty())
 		return true;
 

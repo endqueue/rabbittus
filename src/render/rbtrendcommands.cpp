@@ -297,11 +297,41 @@ static CR_RESULT rbtrend_cmd_record_uploads(
 	crgpu_command_list_begin(upload);
 	crgpu_command_list_pipeline_barrier(upload, before.data, (uint32_t)before.size(), nullptr, 0);
 	// In each store's order: a ONCE store's uploads may overlap, and the
-	// later write is the one that has to land. A MANY store's share no
-	// byte (card A81).
-	for (rbtrend_buffer_store *store : cmd_list->staged_stores)
-		for (const rbtrend_buffer_upload &staged : store->uploads)
+	// later write is the one that has to land. Carrottus GPU orders two
+	// copies into the same bytes only by a COPY_DEST to COPY_DEST entry
+	// between them (crgpu_command_list_pipeline_barrier(), card S109), so
+	// one is recorded before an upload that overlaps any since the last
+	// one, and only then. A MANY store's share no byte (card A81) and need
+	// none. The uploads since the last entry are bounded by [lo, hi): one
+	// outside it (the usual case, a pool's writes one after another) is
+	// known apart at once, and only one inside it is compared with each.
+	for (rbtrend_buffer_store *store : cmd_list->staged_stores) {
+		size_t since = 0;
+		uint64_t lo = UINT64_MAX, hi = 0;
+		for (size_t i = 0; i < store->uploads.size(); ++i) {
+			const rbtrend_buffer_upload &staged = store->uploads[i];
+			const uint64_t end                  = staged.offset + staged.size;
+			bool overlaps                       = false;
+			if (staged.offset < hi && lo < end)
+				for (size_t k = since; k < i && !overlaps; ++k) {
+					const rbtrend_buffer_upload &earlier = store->uploads[k];
+					overlaps = staged.offset < earlier.offset + earlier.size && earlier.offset < end;
+				}
+			if (overlaps) {
+				const crgpu_buffer_barrier order{{CR_STRUCT_TYPE_GPU_BUFFER_BARRIER, nullptr}, store->buffer, CRGPU_RESOURCE_STATE_COPY_DEST,
+				                                 CRGPU_RESOURCE_STATE_COPY_DEST};
+				crgpu_command_list_pipeline_barrier(upload, &order, 1, nullptr, 0);
+				since = i;
+				lo    = UINT64_MAX;
+				hi    = 0;
+			}
+			if (staged.offset < lo)
+				lo = staged.offset;
+			if (end > hi)
+				hi = end;
 			crgpu_command_list_copy_buffer(upload, staged.source, store->buffer, staged.source_offset, staged.offset, staged.size);
+		}
+	}
 	for (const rbtrend_upload_copy &copy : copies)
 		crgpu_command_list_copy_buffer(upload, copy.source, copy.destination, copy.source_offset, copy.destination_offset, copy.size);
 	if (!after.empty())
@@ -516,6 +546,7 @@ void rbtrend_command_list_reset(rbtrend_command_list cmd_list) {
 	cmd_list->side_bytes.clear();
 	cmd_list->side_refs.clear();
 	cmd_list->recording_error  = false;
+	cmd_list->pass_view        = 0;
 	cmd_list->command_sends.clear();
 	cmd_list->send_count       = 0;
 	cmd_list->recording_result = RBT_RESULT_OK;
@@ -1186,8 +1217,10 @@ static void rbtrend_send_command_recorded(
 		}
 	}
 
-	// The three commands that stand for others are expanded into them here,
-	// from the pass or list as it is now, and are not recorded themselves.
+	// The four commands that stand for others are expanded into them here,
+	// from the pass, list or batch as it is now, and are not recorded
+	// themselves. DRAW_LIST and DRAW_BATCH meet the pass's viewport and
+	// scissor rule in their expansions, after their own checks.
 	if (cmd._type == RBTREND_COMMAND_BEGIN_RENDER_PASS) {
 		rbtrend_render_pass pass = cmd._params._begin_render_pass._pass;
 		if (!pass) {
@@ -1299,7 +1332,13 @@ static void rbtrend_send_command_recorded(
 		} else {
 			p._color_targets = nullptr;
 		}
+		// A pass starts with neither set. One begun inside an open pass
+		// leaves its state alone: the compile reports the nesting.
+		if (!(cmd_list->pass_view & RBTREND_PASS_VIEW_OPEN))
+			cmd_list->pass_view = RBTREND_PASS_VIEW_OPEN | RBTREND_PASS_VIEW_MISSING;
 	}
+	if (cmd._type == RBTREND_COMMAND_END_RENDERING)
+		cmd_list->pass_view = 0;
 
 	if (cmd._type == RBTREND_COMMAND_BEGIN_LABEL) {
 		auto &p = cmd._params._begin_label;
@@ -1399,6 +1438,9 @@ static void rbtrend_send_command_recorded(
 		} else {
 			p._viewports = nullptr;
 		}
+		// Draws read viewport 0; one set outside a pass counts for none.
+		if ((cmd_list->pass_view & RBTREND_PASS_VIEW_OPEN) && p._first_viewport == 0 && p._viewport_count > 0)
+			cmd_list->pass_view &= (uint8_t)~RBTREND_PASS_VIEW_NO_VIEWPORT;
 	}
 
 	if (cmd._type == RBTREND_COMMAND_SET_SCISSOR_RECTS) {
@@ -1413,6 +1455,8 @@ static void rbtrend_send_command_recorded(
 		} else {
 			p._scissor_rects = nullptr;
 		}
+		if ((cmd_list->pass_view & RBTREND_PASS_VIEW_OPEN) && p._first_scissor_rect == 0 && p._scissor_rect_count > 0)
+			cmd_list->pass_view &= (uint8_t)~RBTREND_PASS_VIEW_NO_SCISSOR;
 	}
 
 	if (cmd._type == RBTREND_COMMAND_DRAW_INDIRECT || cmd._type == RBTREND_COMMAND_DRAW_INDEXED_INDIRECT) {
@@ -2267,6 +2311,13 @@ static void rbtrend_send_command_recorded(
 			cmd_list->recording_error = true;
 			return;
 		}
+	}
+
+	// A draw in a pass that hasn't set viewport 0 and scissor rectangle 0,
+	// after the command's own checks, each keeping its message.
+	if (!rbtrend_pass_view_check(cmd_list, cmd._type)) {
+		cmd_list->recording_error = true;
+		return;
 	}
 
 	// Ray tracing's commands change what they name only once the command can
@@ -4772,6 +4823,14 @@ static bool rbtrend_cmd_rt_builds(rbtrend_command_list cmd_list, size_t first, s
 			return false;
 		}
 		rbtrend_cmd_transition_store(cmd_list, sizes, CRGPU_RESOURCE_STATE_COPY_SOURCE);
+		// The readback's 8 bytes are written by every build of the BLAS,
+		// another in this list or in a submission still running, which
+		// only a COPY_DEST to COPY_DEST entry orders (Carrottus GPU, card
+		// S109; a READBACK buffer is always in COPY_DEST). A build is no
+		// per-frame work, so the entry is recorded at each.
+		const crgpu_buffer_barrier order{{CR_STRUCT_TYPE_GPU_BUFFER_BARRIER, nullptr}, blas->size_readback, CRGPU_RESOURCE_STATE_COPY_DEST,
+		                                 CRGPU_RESOURCE_STATE_COPY_DEST};
+		crgpu_command_list_pipeline_barrier(cmd, &order, 1, nullptr, 0);
 		crgpu_command_list_copy_buffer(cmd, sizes->buffer, blas->size_readback, 0, 0, sizeof(uint64_t));
 	}
 
@@ -6590,7 +6649,8 @@ static bool rbtrend_cmd_prepare_lit_scenes(rbtrend_command_list cmd_list) {
 	for (rbtrend_material material : materials) {
 		// A layered material: the instance's neutral arrays filled, if
 		// nothing has written them (rbtrendlit_internal.hpp), each layer
-		// cleared to its map's neutral texel.
+		// cleared to its map's neutral texel, the clear value each array is
+		// made with (card A100 a).
 		if (!neutral_checked && material->layout && material->layout == lit.layered_layout && lit.layered_neutral_view[0]) {
 			neutral_checked = true;
 			for (uint32_t map = 0; map < 3; ++map) {
@@ -6624,10 +6684,10 @@ static bool rbtrend_cmd_prepare_lit_scenes(rbtrend_command_list cmd_list) {
 			if (!rbtrend_cmd_range_written(cmd_list, specular) || !rbtrend_cmd_range_written(cmd_list, irradiance)) {
 				rbtrend_cmd_transition_range(cmd_list, specular, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
 				rbtrend_cmd_transition_range(cmd_list, irradiance, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
-				// Cleared to 0 in every channel: the clear value every texture is
-				// made with (rbtrend_texture2d_create leaves the image's clear_value
-				// zeroed), so D3D12 clears at its fast rate and its debug layer
-				// doesn't warn of a mismatch. Only .rgb of either cube is read.
+				// Cleared to 0 in every channel: the clear value both cubes are
+				// made with (chained by rbtrend_lit_environment_create, card
+				// A100 a), so a backend that takes the hint clears at its fast
+				// rate. Only .rgb of either cube is read.
 				for (uint32_t mip = 0; mip < env->specular_mips; ++mip) {
 					const uint32_t side = rbtrend_mip_size(env->desc.specular_size, mip);
 					for (uint32_t face = 0; face < 6; ++face)

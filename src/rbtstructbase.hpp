@@ -5,10 +5,11 @@
 // rbtcore.h) before it reads any other field, written once so that every
 // module returns the same result for the same struct.
 //
-// These refuse any chain: for every struct but RBTJOBS_SCHEDULER, anything in
-// a chain is a struct this build doesn't take there. A call that takes a
-// chained struct walks its own chain instead (rbtjobs_scheduler_check, which
-// takes RBTJOBS_SCHEDULER_GROUPS).
+// These refuse any chain: anything in a chain is a struct this build doesn't
+// take there. A call that takes a chained struct walks its own chain instead
+// (rbtjobs_scheduler_check, which takes RBTJOBS_SCHEDULER_GROUPS; Rend's
+// particle effect, cascade fit, material values and texture desc among
+// them).
 
 #include "rbtcore.h"
 #include <stddef.h>

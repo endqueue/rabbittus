@@ -50,11 +50,18 @@ typedef struct RBTREND_SWAP_CHAIN_DESC {
 	uint32_t width;
 	/** Height of the back buffers in pixels. Never 0. */
 	uint32_t height;
-	/** How many back buffers. Passed to Carrottus GPU as it is. */
+	/** How many back buffers. Passed to Carrottus GPU as it is: one outside
+	 * what crgpu_surface_get_image_count_range() reports for the surface is
+	 * refused. */
 	uint32_t buffer_count;
-	/** Pixel format of the back buffers. Passed to Carrottus GPU as it is. */
+	/** Pixel format of the back buffers. Passed to Carrottus GPU as it is,
+	 * in sRGB's colour space (CRGPU_COLOR_SPACE_SRGB_NONLINEAR): one the
+	 * surface doesn't take in it is refused (crgpu_surface_get_formats()). */
 	CRGPU_FORMAT format;
-	/** How presenting is paced. Passed to Carrottus GPU as it is. */
+	/** How presenting is paced. Passed to Carrottus GPU as it is: one
+	 * crgpu_surface_get_present_modes() doesn't report for the surface is
+	 * refused, never replaced. The swap chain keeps as many frames in
+	 * flight as the instance (RBTREND_INSTANCE_DESC::frames_in_flight). */
 	CRGPU_PRESENT_MODE present_mode;
 } RBTREND_SWAP_CHAIN_DESC;
 
@@ -194,9 +201,14 @@ RBT_RESULT rbtrend_swap_chain_get_back_buffer_size(
  * @param[in]  swap_chain Swap chain to present.
  * @param[out] out_error  Why it failed, when it did. May be NULL.
  *
- * @return RBT_RESULT_OK, or RBT_RESULT_INVALID_ARGUMENT if @p swap_chain is
+ * @return RBT_RESULT_OK; RBT_RESULT_INVALID_ARGUMENT if @p swap_chain is
  *         NULL, it has no back buffers, or no list presenting into an
- *         acquired back buffer has been submitted.
+ *         acquired back buffer has been submitted; RBT_RESULT_REND_DEVICE_LOST
+ *         if the device was lost; or RBT_RESULT_REND_GPU_FAILURE, its message
+ *         naming Carrottus GPU's result, if the present failed (the surface
+ *         changed so that the swap chain can no longer present to it, which
+ *         rbtrend_swap_chain_resize() answers, or the surface is gone). The
+ *         back buffer is no longer acquired after any of the last three.
  */
 RBT_RESULT rbtrend_swap_chain_present(rbtrend_swap_chain swap_chain, RBTREND_ERROR *out_error);
 

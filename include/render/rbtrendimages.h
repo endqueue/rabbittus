@@ -52,7 +52,11 @@ enum {
  * shader and sampled at `vec2(u, 0.5)`.
  */
 typedef struct RBTREND_TEXTURE2D_DESC {
-	/** This struct's type, RBT_STRUCT_TYPE_REND_TEXTURE2D_DESC, and its chain (rbtcore.h, "Struct bases"). */
+	/**
+	 * This struct's type, RBT_STRUCT_TYPE_REND_TEXTURE2D_DESC, and its chain
+	 * (rbtcore.h, "Struct bases"): RBTREND_TEXTURE_CLEAR_VALUE may be chained
+	 * on, once; nothing else.
+	 */
 	RBT_STRUCT_BASE base;
 	/** Width of mip 0 in texels. Never 0. */
 	uint32_t width;
@@ -102,6 +106,57 @@ typedef struct RBTREND_TEXTURE2D_DESC {
 } RBTREND_TEXTURE2D_DESC;
 
 /**
+ * @brief The value a render or depth target is most often cleared to,
+ * chained onto RBTREND_TEXTURE2D_DESC: a hint of speed, never a value any
+ * clear uses. Since 0.3.0.
+ *
+ * What a texture is cleared to is always the clear's own
+ * (RBTREND_COLOR_TARGET's `clear_color`, RBTREND_DEPTH_TARGET's
+ * `clear_depth` and `clear_stencil`, rbtrend_framebuffer_clear_colors(),
+ * rbtrend_framebuffer_clear_depth()), on every backend; this changes no
+ * result. Rend hands it to Carrottus GPU as the image's clear value
+ * (crgpu_image_desc::clear_value, in the texture's own format), where a
+ * backend that takes the hint may clear faster to exactly this value, and
+ * a clear to another value, or of a texture with none chained, may be
+ * slower and draw that backend's debug warning. Chain the value the
+ * texture is cleared to; a texture cleared to more than one value gains
+ * nothing from it.
+ *
+ * Read only for a texture whose usage has
+ * RBTREND_TEXTURE_USAGE_BIT_RENDER_TARGET or _DEPTH_STENCIL; chained onto
+ * one with neither, it is refused (rbtrend_texture2d_create()). Which
+ * members are read is the texture's format, as Carrottus GPU reads its
+ * clear value:
+ *   - a depth format (CRGPU_FORMAT_D16_UNORM, _D32_FLOAT,
+ *     _D24_UNORM_S8_UINT, _D32_FLOAT_S8X24_UINT): `depth`, and `stencil`
+ *     where the format has a stencil;
+ *   - any other format: `color`.
+ * A member not read is not checked.
+ *
+ * The struct is only read during rbtrend_texture2d_create(); its value is
+ * kept for the texture's life, across rbtrend_texture2d_resize(), and not
+ * handed back by rbtrend_texture2d_get_desc(), which writes no chain.
+ */
+typedef struct RBTREND_TEXTURE_CLEAR_VALUE {
+	/** RBT_STRUCT_TYPE_REND_TEXTURE_CLEAR_VALUE, chained onto RBTREND_TEXTURE2D_DESC. */
+	RBT_STRUCT_BASE base;
+	/**
+	 * The color, red, green, blue and alpha, as RBTREND_COLOR_TARGET's
+	 * `clear_color` takes them (the hint helps only where the two are
+	 * equal; for an integer format too, compared as floats); each finite.
+	 * Read for a colour format.
+	 */
+	float color[4];
+	/** The depth, 0 to 1. Read for a depth format. */
+	float depth;
+	/**
+	 * The stencil, 0 to 255. Read for a depth format with a stencil
+	 * (CRGPU_FORMAT_D24_UNORM_S8_UINT, _D32_FLOAT_S8X24_UINT).
+	 */
+	uint32_t stencil;
+} RBTREND_TEXTURE_CLEAR_VALUE;
+
+/**
  * @brief Opaque handle to a 2D texture or 2D texture array.
  */
 typedef struct rbtrend_texture2d_t *rbtrend_texture2d;
@@ -112,24 +167,38 @@ typedef struct rbtrend_texture2d_t *rbtrend_texture2d;
  * rbtrend_texture2d_update().
  *
  * @param[in]  instance    Instance whose device the texture is created on.
- * @param[in]  desc        Texture configuration. Only read during the call.
+ * @param[in]  desc        Texture configuration, and its chain. Only read
+ *                         during the call.
  * @param[out] out_texture Receives the texture; NULL on failure.
  * @param[out] out_error   Why it failed, when it did. May be NULL.
  *
- * @return RBT_RESULT_OK; RBT_RESULT_INVALID_ARGUMENT if @p instance, @p desc or
- *         @p out_texture is NULL, `width` or `height` is 0, `format` is
- *         CRGPU_FORMAT_UNKNOWN, or `cube_capable` is set on a texture
- *         that isn't square or whose `array_layers` is not a multiple of
- *         six; after the format's check and before the sample count's,
- *         RBT_RESULT_UNSUPPORTED if `format` is block-compressed and the
- *         instance's device was created without its feature, then
- *         RBT_RESULT_INVALID_ARGUMENT if `format` is block-compressed and
- *         `usage` is anything but RBTREND_TEXTURE_USAGE_BIT_SHADER_RESOURCE,
- *         or `width` or `height` isn't whole blocks, each its own check;
- *         RBT_RESULT_UNSUPPORTED if `sample_count` is above 1; the
- *         struct codes for `desc->base`; RBT_RESULT_OUT_OF_MEMORY; or the code
- *         for Carrottus GPU's result if the image can't be created
- *         (rbtrendcontext.h, "Results and errors").
+ * @return RBT_RESULT_OK, or, in the order checked:
+ *         - RBT_RESULT_INVALID_ARGUMENT if @p instance or @p desc is NULL;
+ *         - RBT_RESULT_STRUCT_WRONG_TYPE for `desc->base.type`; then,
+ *           walking `desc->base.next`, RBT_RESULT_STRUCT_UNKNOWN_IN_CHAIN
+ *           for a chained struct other than RBTREND_TEXTURE_CLEAR_VALUE and
+ *           RBT_RESULT_STRUCT_DUPLICATE_IN_CHAIN for a second one;
+ *         - RBT_RESULT_INVALID_ARGUMENT if `width` or `height` is 0 or
+ *           `format` is CRGPU_FORMAT_UNKNOWN; then, for a block-compressed
+ *           `format`, RBT_RESULT_UNSUPPORTED if the instance's device was
+ *           created without its feature, and RBT_RESULT_INVALID_ARGUMENT if
+ *           `usage` is anything but RBTREND_TEXTURE_USAGE_BIT_SHADER_RESOURCE,
+ *           or `width` or `height` isn't whole blocks, each its own check;
+ *           RBT_RESULT_UNSUPPORTED if `sample_count` is above 1;
+ *           RBT_RESULT_INVALID_ARGUMENT if `cube_capable` is set on a
+ *           texture that isn't square or whose `array_layers` is not a
+ *           multiple of six;
+ *         - with a clear value chained, RBT_RESULT_INVALID_ARGUMENT if
+ *           `usage` has neither RBTREND_TEXTURE_USAGE_BIT_RENDER_TARGET nor
+ *           RBTREND_TEXTURE_USAGE_BIT_DEPTH_STENCIL; for a colour format, if
+ *           a `color` component is not finite (each its own check, 0 to 3);
+ *           for a depth format, if `depth` is not finite, is below 0, or is
+ *           above 1 (each its own check), then, where the format has a
+ *           stencil, if `stencil` is above 255;
+ *         - RBT_RESULT_INVALID_ARGUMENT if @p out_texture is NULL;
+ *         - RBT_RESULT_OUT_OF_MEMORY; or the code for Carrottus GPU's
+ *           result if the image can't be created (rbtrendcontext.h,
+ *           "Results and errors").
  *
  * @see rbtrend_texture2d_destroy()
  */
@@ -160,7 +229,8 @@ void rbtrend_texture2d_destroy(rbtrend_texture2d texture);
  * except that `mip_levels` and `array_layers` are the counts actually
  * allocated, and `width` and `height` follow rbtrend_texture2d_resize().
  *
- * The whole struct is written, `base` included.
+ * The whole struct is written, `base` included, with no chain: a clear
+ * value chained at creation is not handed back.
  *
  * @param[in]  texture  Texture to read.
  * @param[out] out_desc Receives the descriptor.

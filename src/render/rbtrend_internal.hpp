@@ -907,6 +907,12 @@ typedef struct rbtrend_command_list_t {
 	std::vector<side_ref> side_refs{};
 	/* Set by rbtrend_command_list_send on a malformed command; fails compile until reset. */
 	bool recording_error{false};
+	/* The pass the recording is in, as sent (RBTREND_PASS_VIEW_*): whether
+	 * one is open, and which of viewport 0 and scissor rectangle 0 it hasn't
+	 * set since its BEGIN_RENDERING. The send refuses a draw while either is
+	 * missing (rbtrend_pass_view_check). In recording_error's padding;
+	 * cleared by a reset. */
+	uint8_t pass_view{0};
 	/* What a compile or submit works in and drops when the call is done,
 	 * kept here with its capacity so a list compiled and submitted every
 	 * frame stops allocating once each has grown (no allocation per frame,
@@ -961,7 +967,7 @@ typedef struct rbtrend_command_list_t {
 	/* For each command in [commands], the rbtrend_command_list_send it came from,
 	 * counted from the last reset: what a compile's message names, since a
 	 * send that stands for others (BEGIN_RENDER_PASS, SET_COMPUTE_PASS,
-	 * DRAW_LIST) records several commands. */
+	 * DRAW_LIST, DRAW_BATCH) records several commands. */
 	std::vector<uint32_t> command_sends{};
 	uint32_t send_count{0};
 	/* How deep rbtrend_command_list_send is in itself: an expansion sends the
@@ -1043,6 +1049,68 @@ typedef struct rbtrend_command_list_t {
 	 * (RBTREND_ENTER_LIST). */
 	rbt_overlap entered{};
 } rbtrend_command_list_t;
+
+/* rbtrend_command_list_t::pass_view's bits. The two missing bits are set
+ * only while OPEN is. */
+enum : uint8_t {
+	RBTREND_PASS_VIEW_OPEN        = 1u << 0, /* a BEGIN_RENDERING sent, its END_RENDERING not yet */
+	RBTREND_PASS_VIEW_NO_VIEWPORT = 1u << 1, /* viewport 0 not set since it */
+	RBTREND_PASS_VIEW_NO_SCISSOR  = 1u << 2, /* scissor rectangle 0 not set since it */
+	RBTREND_PASS_VIEW_MISSING     = RBTREND_PASS_VIEW_NO_VIEWPORT | RBTREND_PASS_VIEW_NO_SCISSOR,
+};
+
+/* The name of [type] as the send's messages spell it if it is a draw
+ * command (every command allowed inside a pass that draws), else NULL. A
+ * command added to rbtrendcommands.h is placed here, draw or not: the
+ * static_assert below names the last command this table was written
+ * against. */
+static inline const char *rbtrend_draw_command_name(RBTREND_COMMAND_TYPE type) {
+	switch (type) {
+	case RBTREND_COMMAND_DRAW:
+		return "DRAW";
+	case RBTREND_COMMAND_DRAW_INDEXED:
+		return "DRAW_INDEXED";
+	case RBTREND_COMMAND_DRAW_INSTANCED:
+		return "DRAW_INSTANCED";
+	case RBTREND_COMMAND_DRAW_INSTANCED_INDEXED:
+		return "DRAW_INSTANCED_INDEXED";
+	case RBTREND_COMMAND_DRAW_INDIRECT:
+		return "DRAW_INDIRECT";
+	case RBTREND_COMMAND_DRAW_INDEXED_INDIRECT:
+		return "DRAW_INDEXED_INDIRECT";
+	case RBTREND_COMMAND_DISPATCH_MESH:
+		return "DISPATCH_MESH";
+	case RBTREND_COMMAND_DRAW_LIST:
+		return "DRAW_LIST";
+	case RBTREND_COMMAND_DRAW_BATCH:
+		return "DRAW_BATCH";
+	case RBTREND_COMMAND_DRAW_PARTICLES:
+		return "DRAW_PARTICLES";
+	default:
+		return nullptr;
+	}
+}
+// RBTREND_COMMAND_TYPE is a uint32_t, so -Wswitch can't name a command
+// added after these: this does. Place the new command above, then move this
+// to it.
+static_assert(RBTREND_COMMAND_COPY_TO_READBACK == 56, "a command was added: say in rbtrend_draw_command_name whether it draws");
+
+/* The send's refusal of a draw command in a pass that hasn't set viewport 0
+ * and scissor rectangle 0 since its BEGIN_RENDERING (rbtrendcommands.h,
+ * BEGIN_RENDERING): false, reported for the next compile, for such a draw;
+ * true for everything else. The state is tested first, so a send in a pass
+ * that set both pays one byte's test. A draw outside any pass is the
+ * compile's to refuse. */
+static inline bool rbtrend_pass_view_check(rbtrend_command_list cmd_list, RBTREND_COMMAND_TYPE type) {
+	if (!(cmd_list->pass_view & RBTREND_PASS_VIEW_MISSING))
+		return true;
+	const char *name = rbtrend_draw_command_name(type);
+	if (!name)
+		return true;
+	if (cmd_list->pass_view & RBTREND_PASS_VIEW_NO_VIEWPORT)
+		return rbtrend_cmd_report(cmd_list, RBT_RESULT_INVALID_ARGUMENT, "%s in a pass that hasn't set viewport 0 since its BEGIN_RENDERING", name);
+	return rbtrend_cmd_report(cmd_list, RBT_RESULT_INVALID_ARGUMENT, "%s in a pass that hasn't set scissor rectangle 0 since its BEGIN_RENDERING", name);
+}
 
 #define RBTREND_SWAP_CHAIN_NO_IMAGE 0xFFFFFFFFu
 

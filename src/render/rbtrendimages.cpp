@@ -3,6 +3,8 @@
 #include "rbtrend_internal.hpp"
 #include "rbtrendimages_internal.hpp"
 
+#include <cmath>
+
 // rbtrend_texture*_create pass desc->usage straight through as
 // CRGPU_IMAGE_USAGE, which is only right while the bits line up.
 static_assert(RBTREND_TEXTURE_USAGE_BITS(RBTREND_TEXTURE_USAGE_BIT_SHADER_RESOURCE) == CRGPU_IMAGE_USAGE(CRGPU_IMAGE_USAGE_SAMPLED));
@@ -695,8 +697,19 @@ RBT_RESULT rbtrend_texture2d_create(
 	RBTREND_ENTER(instance, "rbtrend_texture2d_create");
 	if (!desc)
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc is NULL");
-	if (const RBT_RESULT base = rbtrend_base_check(out_error, "desc", &desc->base, RBT_STRUCT_TYPE_REND_TEXTURE2D_DESC))
-		return base;
+	// The desc takes one chained struct, a clear value (card A100 a): its
+	// own walk, in the order of Rend's other one-type chains.
+	if (desc->base.type != RBT_STRUCT_TYPE_REND_TEXTURE2D_DESC)
+		return rbtrend_fail(out_error, RBT_RESULT_STRUCT_WRONG_TYPE, "desc %s", rbt_struct_check_message(RBT_RESULT_STRUCT_WRONG_TYPE));
+	const RBTREND_TEXTURE_CLEAR_VALUE *clear_value = nullptr;
+	for (const RBT_STRUCT_BASE *link = desc->base.next; link; link = link->next) {
+		if (link->type != RBT_STRUCT_TYPE_REND_TEXTURE_CLEAR_VALUE)
+			return rbtrend_fail(out_error, RBT_RESULT_STRUCT_UNKNOWN_IN_CHAIN,
+			                    "desc has a struct chained on other than RBTREND_TEXTURE_CLEAR_VALUE, the one it takes");
+		if (clear_value)
+			return rbtrend_fail(out_error, RBT_RESULT_STRUCT_DUPLICATE_IN_CHAIN, "desc has RBTREND_TEXTURE_CLEAR_VALUE chained on twice");
+		clear_value = (const RBTREND_TEXTURE_CLEAR_VALUE *)link;
+	}
 	if (desc->width == 0)
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "width is 0");
 	if (desc->height == 0)
@@ -735,6 +748,33 @@ RBT_RESULT rbtrend_texture2d_create(
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "a cube-capable texture has array_layers in sixes, and this has 0");
 	if (desc->cube_capable && desc->array_layers % 6 != 0)
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "a cube-capable texture has array_layers in sixes, and this has %u", desc->array_layers);
+	// The clear value's members the format reads, after the usage and the
+	// format they depend on.
+	const uint64_t aspects = rbtrend_texture2d_view_aspect_mask(desc->format);
+	if (clear_value) {
+		if (!(desc->usage & (RBTREND_TEXTURE_USAGE_BIT_RENDER_TARGET | RBTREND_TEXTURE_USAGE_BIT_DEPTH_STENCIL)))
+			return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT,
+			                    "desc has RBTREND_TEXTURE_CLEAR_VALUE chained on, and usage %u has neither RBTREND_TEXTURE_USAGE_BIT_RENDER_TARGET nor "
+			                    "RBTREND_TEXTURE_USAGE_BIT_DEPTH_STENCIL",
+			                    (unsigned)desc->usage);
+		if (aspects & CRGPU_IMAGE_ASPECT_COLOR) {
+			for (uint32_t i = 0; i < 4; ++i) {
+				if (!std::isfinite(clear_value->color[i]))
+					return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "the clear value's color[%u] is not finite", i);
+			}
+		} else {
+			if (!std::isfinite(clear_value->depth))
+				return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "the clear value's depth is not finite");
+			if (clear_value->depth < 0.0f)
+				return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "the clear value's depth, %g, is below 0", (double)clear_value->depth);
+			if (clear_value->depth > 1.0f)
+				return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "the clear value's depth, %g, is above 1", (double)clear_value->depth);
+			if (aspects & CRGPU_IMAGE_ASPECT_STENCIL) {
+				if (clear_value->stencil > 255)
+					return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "the clear value's stencil, %u, is above 255", clear_value->stencil);
+			}
+		}
+	}
 	if (!out_texture)
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "out_texture is NULL");
 
@@ -745,6 +785,9 @@ RBT_RESULT rbtrend_texture2d_create(
 
 	result->instance             = instance;
 	result->desc                 = *desc;
+	// The caller's chain is borrowed for the call only: the texture keeps no
+	// pointer into it.
+	result->desc.base            = rbt_struct_base(RBT_STRUCT_TYPE_REND_TEXTURE2D_DESC);
 	result->requested_mip_levels = desc->mip_levels;
 
 	crgpu_image_desc image_desc{};
@@ -759,6 +802,18 @@ RBT_RESULT rbtrend_texture2d_create(
 	image_desc.mip_levels   = desc->mip_levels ? desc->mip_levels : rbtrend_compute_mip_levels(desc->width, desc->height);
 	image_desc.cube_capable = desc->cube_capable;
 	image_desc.debug_name   = desc->debug_name;
+	// None chained names none (UNKNOWN, zeroed). One chained is taken in the
+	// texture's own format, as Carrottus GPU reads it.
+	if (clear_value) {
+		image_desc.clear_value.format = desc->format;
+		if (aspects & CRGPU_IMAGE_ASPECT_COLOR) {
+			for (uint32_t i = 0; i < 4; ++i)
+				image_desc.clear_value.color[i] = clear_value->color[i];
+		} else {
+			image_desc.clear_value.depth_stencil.depth   = clear_value->depth;
+			image_desc.clear_value.depth_stencil.stencil = (aspects & CRGPU_IMAGE_ASPECT_STENCIL) ? (uint8_t)clear_value->stencil : 0;
+		}
+	}
 
 	RBT_RESULT result_code = RBT_RESULT_OK;
 	if (!rbtrend_texture_layouts_reset(&result->tracking, image_desc.mip_levels, image_desc.array_layers)) {

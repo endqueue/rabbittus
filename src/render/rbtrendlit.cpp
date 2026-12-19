@@ -1881,8 +1881,15 @@ static bool rbtrend_lit_layered_neutral(rbtrend_instance instance) {
 	static const CRGPU_FORMAT formats[3] = {CRGPU_FORMAT_R8G8B8A8_UNORM, CRGPU_FORMAT_R16G16B16A16_FLOAT, CRGPU_FORMAT_R8G8B8A8_UNORM};
 	for (uint32_t map = 0; map < 3; ++map) {
 		if (!lit.layered_neutral[map]) {
+			// Each layer is cleared to the map's neutral texel
+			// (rbtrend_cmd_prepare_lit_scenes()), so that value is chained.
+			RBTREND_TEXTURE_CLEAR_VALUE neutral{};
+			neutral.base = rbt_struct_base(RBT_STRUCT_TYPE_REND_TEXTURE_CLEAR_VALUE);
+			for (uint32_t i = 0; i < 4; ++i)
+				neutral.color[i] = rbtrend_lit_layered_neutral_texel[map][i];
 			RBTREND_TEXTURE2D_DESC desc{};
 			desc.base         = rbt_struct_base(RBT_STRUCT_TYPE_REND_TEXTURE2D_DESC);
+			desc.base.next    = &neutral.base;
 			desc.width        = 1;
 			desc.height       = 1;
 			desc.format       = formats[map];
@@ -2253,10 +2260,13 @@ rbtrend_lit_environment_t::~rbtrend_lit_environment_t() {
 }
 
 // A texture of [layers] square layers of [size] and [mips] for Rend's own
-// work, rendered to and sampled; a cube when [layers] is 6.
-static rbtrend_texture2d rbtrend_lit_work_texture(rbtrend_instance instance, uint32_t size, uint32_t mips, uint32_t layers, CRGPU_FORMAT format) {
+// work, rendered to and sampled; a cube when [layers] is 6. [clear_value]
+// chained where Rend clears it to one value, else NULL (card A100 a).
+static rbtrend_texture2d rbtrend_lit_work_texture(rbtrend_instance instance, uint32_t size, uint32_t mips, uint32_t layers, CRGPU_FORMAT format,
+                                                  const RBTREND_TEXTURE_CLEAR_VALUE *clear_value) {
 	RBTREND_TEXTURE2D_DESC desc{};
 	desc.base = rbt_struct_base(RBT_STRUCT_TYPE_REND_TEXTURE2D_DESC);
+	desc.base.next = clear_value ? &clear_value->base : nullptr;
 	desc.width        = size;
 	desc.height       = size;
 	desc.format       = format;
@@ -2338,9 +2348,14 @@ RBT_RESULT rbtrend_lit_environment_create(
 		RBTREND_DESTRUCT__T(env, rbtrend_lit_environment_t);
 		return rbtrend_fail(out_error, RBT_RESULT_OUT_OF_MEMORY, "no memory for the environment's views");
 	}
-	env->radiance   = rbtrend_lit_work_texture(instance, desc->specular_size, log2_of(desc->specular_size) + 1, 6, RBTREND_ENVIRONMENT_FORMAT);
-	env->specular   = rbtrend_lit_work_texture(instance, desc->specular_size, env->specular_mips, 6, RBTREND_ENVIRONMENT_FORMAT);
-	env->irradiance = rbtrend_lit_work_texture(instance, desc->irradiance_size, 1, 6, RBTREND_ENVIRONMENT_FORMAT);
+	// The specular and irradiance cubes are cleared to 0 where never filled
+	// (rbtrend_cmd_prepare_lit_scenes()), so that value is chained; the
+	// radiance cube is written whole by Rend's own passes and names none.
+	RBTREND_TEXTURE_CLEAR_VALUE black{};
+	black.base = rbt_struct_base(RBT_STRUCT_TYPE_REND_TEXTURE_CLEAR_VALUE);
+	env->radiance   = rbtrend_lit_work_texture(instance, desc->specular_size, log2_of(desc->specular_size) + 1, 6, RBTREND_ENVIRONMENT_FORMAT, nullptr);
+	env->specular   = rbtrend_lit_work_texture(instance, desc->specular_size, env->specular_mips, 6, RBTREND_ENVIRONMENT_FORMAT, &black);
+	env->irradiance = rbtrend_lit_work_texture(instance, desc->irradiance_size, 1, 6, RBTREND_ENVIRONMENT_FORMAT, &black);
 	bool ok         = env->radiance && env->specular && env->irradiance;
 	for (uint32_t face = 0; ok && face < 6; ++face) {
 		env->radiance_faces[face]   = rbtrend_lit_target_view(env->radiance, 0, face);
@@ -4032,12 +4047,12 @@ RBT_RESULT rbtrend_exposure_create(
 	exposure->instance         = instance;
 	exposure->desc             = d;
 	exposure->luminance        = rbtrend_lit_work_texture(instance, RBTREND_EXPOSURE_LUMINANCE_SIZE, log2_of(RBTREND_EXPOSURE_LUMINANCE_SIZE) + 1, 1,
-	                                                     RBTREND_EXPOSURE_LUMINANCE_FORMAT);
+	                                                     RBTREND_EXPOSURE_LUMINANCE_FORMAT, nullptr);
 	exposure->luminance_target = exposure->luminance ? rbtrend_lit_target_view(exposure->luminance, 0, 0) : nullptr;
 	exposure->luminance_view   = exposure->luminance ? rbtrend_lit_whole_view(exposure->luminance, false) : nullptr;
 	bool ok                    = exposure->luminance_target && exposure->luminance_view;
 	for (int i = 0; ok && i < 2; ++i) {
-		exposure->values[i]        = rbtrend_lit_work_texture(instance, 1, 1, 1, RBTREND_EXPOSURE_FORMAT);
+		exposure->values[i]        = rbtrend_lit_work_texture(instance, 1, 1, 1, RBTREND_EXPOSURE_FORMAT, nullptr);
 		exposure->value_targets[i] = exposure->values[i] ? rbtrend_lit_target_view(exposure->values[i], 0, 0) : nullptr;
 		exposure->value_views[i]   = exposure->values[i] ? rbtrend_lit_whole_view(exposure->values[i], false) : nullptr;
 		ok                         = exposure->value_targets[i] && exposure->value_views[i];

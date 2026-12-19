@@ -21,7 +21,17 @@ static CR_RESULT rbtrend_swap_chain_create_native(rbtrend_swap_chain_t *sc) {
 	scd.height          = sc->desc.height;
 	scd.buffer_count    = sc->desc.buffer_count;
 	scd.format          = sc->desc.format;
+	// Rend's swap chains are SDR in sRGB's colour space, as they have always
+	// been on every backend; RBTREND_SWAP_CHAIN_DESC names no colour space
+	// (Carrottus GPU's required since card S11 c). A format the surface
+	// doesn't take in it is refused, never replaced.
+	scd.color_space     = CRGPU_COLOR_SPACE_SRGB_NONLINEAR;
 	scd.present_mode    = sc->desc.present_mode;
+	// As many frames in flight as the instance keeps (card S95):
+	// rbtrend_instance_next_frame() already waits for the frame
+	// frames_in_flight back, so acquire waits for no less (1 to 4, inside
+	// Carrottus GPU's 1 to 16).
+	scd.max_frames_in_flight = sc->instance->desc.frames_in_flight;
 	// Rend's back buffers are the window's size and it scales with a draw
 	// of its own (RBTREND_TODO.md item 40), so the compositor has nothing to
 	// scale: one to one, which every surface takes.
@@ -202,9 +212,14 @@ RBT_RESULT rbtrend_swap_chain_present(rbtrend_swap_chain swap_chain, RBTREND_ERR
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "no back buffer is acquired");
 	if (!swap_chain->submitted)
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "no list presenting into the acquired back buffer has been submitted");
-	crgpu_swap_chain_present(swap_chain->swap_chain);
-	swap_chain->acquired_image = RBTREND_SWAP_CHAIN_NO_IMAGE;
-	swap_chain->submitted      = false;
+	// Carrottus GPU's present returns its result since card S11 d. The frame
+	// is over either way: the back buffer is no longer acquired.
+	const crgpu_present_desc present = {{CR_STRUCT_TYPE_GPU_PRESENT_DESC, nullptr}};
+	const CR_RESULT sr               = crgpu_swap_chain_present(swap_chain->swap_chain, &present);
+	swap_chain->acquired_image       = RBTREND_SWAP_CHAIN_NO_IMAGE;
+	swap_chain->submitted            = false;
+	if (CR_FAILED(sr))
+		return rbtrend_fail_cr(out_error, sr, "crgpu_swap_chain_present failed");
 	return RBT_RESULT_OK;
 }
 

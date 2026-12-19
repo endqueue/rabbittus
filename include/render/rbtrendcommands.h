@@ -315,18 +315,29 @@ enum {
 	RBTREND_COMMAND_DRAW_INSTANCED_INDEXED = 7,
 	/**
 	 * Sets `_viewport_count` viewports, the first of them viewport
-	 * `_first_viewport`.
+	 * `_first_viewport`, for the following draws of the same pass. Draws read
+	 * viewport 0. A pass starts with none (BEGIN_RENDERING): one set outside a
+	 * pass, or in an earlier pass, counts for no draw.
 	 */
 	RBTREND_COMMAND_SET_VIEWPORTS          = 8,
 	/**
 	 * Sets `_scissor_rect_count` scissor rectangles, the first of them
-	 * rectangle `_first_scissor_rect`.
+	 * rectangle `_first_scissor_rect`, for the following draws of the same
+	 * pass. Draws read rectangle 0. A pass starts with none
+	 * (BEGIN_RENDERING): one set outside a pass, or in an earlier pass,
+	 * counts for no draw.
 	 */
 	RBTREND_COMMAND_SET_SCISSOR_RECTS      = 9,
 	/**
 	 * Begins a pass. Draws are only valid inside a pass; BEGIN_RENDERING
 	 * can't be nested and must be closed by END_RENDERING before the list is
 	 * compiled. rbtrend_command_list_compile() fails on any violation.
+	 *
+	 * A pass starts with no viewport and no scissor rectangle, whatever was
+	 * set before it. Send SET_VIEWPORTS and SET_SCISSOR_RECTS, each setting
+	 * index 0, before the pass's first draw. A draw sent in a pass with
+	 * either not set since its BEGIN_RENDERING is refused at the send
+	 * (rbtrend_command_list_send()), whatever it would draw.
 	 *
 	 * The targets of one pass are all 2D views, each one layer, or all 2D
 	 * array views of the same number of layers, which makes it a layered
@@ -497,7 +508,9 @@ enum {
 	 * as they are now), SET_SHADER_PIPELINE with its pipeline, a viewport and
 	 * a scissor rectangle over the whole of the first target (depth 0 to 1),
 	 * and SET_BINDING_SET for each of its fixed sets. It is ended with
-	 * END_RENDERING, and is a pass in every other respect.
+	 * END_RENDERING, and is a pass in every other respect. So its draws meet
+	 * BEGIN_RENDERING's rule for the viewport and scissor rectangle; a
+	 * SET_VIEWPORTS or SET_SCISSOR_RECTS sent after it replaces its own.
 	 */
 	RBTREND_COMMAND_BEGIN_RENDER_PASS           = 23,
 	/**
@@ -890,7 +903,9 @@ enum {
 	 * It stands for the commands it sends (rbtrend_command_list_send()
 	 * expands it there): it sets a pipeline, binding set slot 0, the push
 	 * constants and vertex buffer slot 0, which are the caller's to set
-	 * again after it.
+	 * again after it. It sets neither the viewport nor the scissor rectangle:
+	 * it draws with the pass's, and is refused at the send, as every draw is,
+	 * in a pass that hasn't set them (BEGIN_RENDERING), even with no shapes.
 	 */
 	RBTREND_COMMAND_DRAW_BATCH                  = 40,
 	/**
@@ -2164,9 +2179,18 @@ void rbtrend_command_list_reset(rbtrend_command_list cmd_list);
  *   the target, or a `_samples`, `_max_bounces`, `_cull_mask` or `_clamp`
  *   out of its range, or an `_accumulated` + `_samples` that overflows.
  *
- * BEGIN_RENDER_PASS, SET_COMPUTE_PASS and DRAW_LIST are expanded here into
- * the commands they stand for, read from the pass or list as it is now (see
- * each). What those commands are is checked as if they had been sent one by
+ * A draw is refused the same way in a pass that hasn't set viewport 0
+ * and scissor rectangle 0 since its BEGIN_RENDERING (that command's rule):
+ * DRAW, DRAW_INDEXED, DRAW_INSTANCED, DRAW_INSTANCED_INDEXED, DRAW_INDIRECT,
+ * DRAW_INDEXED_INDIRECT, DISPATCH_MESH, DRAW_LIST, DRAW_BATCH and
+ * DRAW_PARTICLES, as sent, whatever a list or batch holds. A draw sent
+ * outside any pass is the compile's to refuse
+ * (rbtrend_command_list_compile()); an empty DRAW_LIST or DRAW_BATCH there
+ * sends nothing and is accepted.
+ *
+ * BEGIN_RENDER_PASS, SET_COMPUTE_PASS, DRAW_LIST and DRAW_BATCH are expanded
+ * here into the commands they stand for, read from the pass, list or batch as
+ * it is now (see each). What those commands are is checked as if they had been sent one by
  * one.
  *
  * Thread: one caller to the list; it may overlap calls on other handles of
@@ -2198,12 +2222,14 @@ void rbtrend_command_list_send(
  * to compile) leaves nothing out of sync.
  *
  * A command refused when it was sent (rbtrend_command_list_send() keeps no
- * result of its own) fails the compile, reported here. Every failure's
- * message starts with the index of the send it is about, counted from the
- * last rbtrend_command_list_reset() from 0, the commands a BEGIN_RENDER_PASS,
- * SET_COMPUTE_PASS or DRAW_LIST stands for counting as that one send:
- * "command 412: BLUR source has nothing in it". A failure at the end of the
- * list (a pass left open) names no command.
+ * result of its own) fails the compile, reported here. Such a refusal is
+ * reported before any failure the rest of this list finds, even at an
+ * earlier command. Every failure's message starts with the index of the
+ * send it is about, counted from the last rbtrend_command_list_reset() from
+ * 0, the commands a BEGIN_RENDER_PASS, SET_COMPUTE_PASS, DRAW_LIST or
+ * DRAW_BATCH stands for counting as that one send: "command 412: BLUR
+ * source has nothing in it". A failure at the end of the list (a pass left
+ * open) names no command.
  *
  * @param[in]  cmd_list  List to compile.
  * @param[out] out_error Why it failed, when it did, naming the command. May
@@ -2221,6 +2247,9 @@ void rbtrend_command_list_send(
  *         list. Also fails on:
  *         - a SET_SHADER_PIPELINE outside a pass or with a NULL pipeline;
  *         - a draw in a pass that hasn't set a pipeline;
+ *         - a draw in a pass that hasn't set viewport 0 and scissor
+ *           rectangle 0 since its BEGIN_RENDERING (refused at the send,
+ *           rbtrend_command_list_send());
  *         - an indexed draw with no index buffer set;
  *         - a SET_INDEX_BUFFER with a NULL buffer;
  *         - a pass with an indirect draw whose argument buffer is also in a
