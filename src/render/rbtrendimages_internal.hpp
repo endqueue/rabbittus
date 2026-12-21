@@ -637,8 +637,9 @@ RBT_RESULT rbtrend_texture2d_mip_chain(
  * chain's): LINEAR an exact box over the source texels each target texel
  * covers, NEAREST one texel. Both views are already in the layouts the pass
  * needs: the source in SHADER_READ_ONLY, the target in
- * COLOR_ATTACHMENT_OPTIMAL. */
-void rbtrend_record_mip_pass(
+ * COLOR_ATTACHMENT_OPTIMAL. Returns its draw's result
+ * (rbtrend_record_fullscreen_pass). */
+CR_RESULT rbtrend_record_mip_pass(
     crgpu_command_list cmd,
     rbtrend_graphics_pipeline pipeline,
     const rbtrend_mip_step &step,

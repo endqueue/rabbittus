@@ -1206,7 +1206,7 @@ RBT_RESULT rbtrend_texture2d_mip_chain(
 	return RBT_RESULT_OK;
 }
 
-void rbtrend_record_mip_pass(
+CR_RESULT rbtrend_record_mip_pass(
     crgpu_command_list cmd,
     rbtrend_graphics_pipeline pipeline,
     const rbtrend_mip_step &step,
@@ -1216,7 +1216,8 @@ void rbtrend_record_mip_pass(
 	rbtrend_downsample_params params{};
 	params.mode[0] = filter == CRGPU_FILTER_LINEAR ? 1u : 0u;
 	// Every texel is drawn, so what the level held is not loaded.
-	rbtrend_record_fullscreen_pass(cmd, pipeline, step.target->image_view, width, height, CRGPU_LOAD_OP_DONT_CARE, step.set, &params, sizeof(params));
+	return rbtrend_record_fullscreen_pass(cmd, pipeline, step.target->image_view, width, height, CRGPU_LOAD_OP_DONT_CARE, step.set, &params,
+	                                      sizeof(params));
 }
 
 extern "C" {
@@ -1255,6 +1256,9 @@ RBT_RESULT rbtrend_texture2d_generate_mips(
 	// Each level of each layer: moved into the layout the pass reads or
 	// renders it in, and every level then put back as an immediate
 	// operation leaves it (rbtrend_immediate_final_layout).
+	// A level's draw refused (Carrottus GPU's checks, cards S55 and S56): the
+	// first refusal, the rest of the work recorded as it was.
+	CR_RESULT drawn         = CR_SUCCESS;
 	const RBT_RESULT result = rbtrend_record_immediate(texture->instance, queue, out_error, [&](crgpu_command_list cmd) {
 		auto move = [&](uint32_t mip, uint32_t layer, CRGPU_IMAGE_LAYOUT from, CRGPU_IMAGE_LAYOUT to) {
 			if (from == to)
@@ -1271,8 +1275,10 @@ RBT_RESULT rbtrend_texture2d_generate_mips(
 			for (uint32_t i = 0; i < levels; ++i) {
 				const uint32_t mip = base_mip + i + 1;
 				move(mip, layer, *texture->tracking.at(mip, layer), CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-				rbtrend_record_mip_pass(cmd, pipeline, chain->steps[(size_t)layer * levels + i], chain->filter, rbtrend_mip_size(texture->desc.width, mip),
-				                       rbtrend_mip_size(texture->desc.height, mip));
+				const CR_RESULT level = rbtrend_record_mip_pass(cmd, pipeline, chain->steps[(size_t)layer * levels + i], chain->filter,
+				                                                rbtrend_mip_size(texture->desc.width, mip), rbtrend_mip_size(texture->desc.height, mip));
+				if (drawn == CR_SUCCESS)
+					drawn = level;
 				move(mip, layer, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
 			}
 			for (uint32_t mip = base_mip; mip <= last_mip; ++mip) {
@@ -1293,6 +1299,9 @@ RBT_RESULT rbtrend_texture2d_generate_mips(
 			*tracked                      = rbtrend_immediate_final_layout(*tracked, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
 		}
 	}
+	// The barriers ran whatever was drawn, so the layouts above stand.
+	if (CR_FAILED(drawn))
+		return rbtrend_fail(out_error, rbtrend_result_from_cr(drawn), "a level's draw was refused by Carrottus GPU (%s)", cr_result_str(drawn));
 	return RBT_RESULT_OK;
 }
 

@@ -228,8 +228,11 @@ bool rbtrend_builtin_downsample_format(CRGPU_FORMAT format);
  * NULL). The target is in COLOR_ATTACHMENT_OPTIMAL and what [set] reads in
  * SHADER_READ_ONLY already; layouts are the caller's. [load_op] is
  * CRGPU_LOAD_OP_LOAD to draw over what the target holds (a blending
- * pipeline), CRGPU_LOAD_OP_DONT_CARE when every texel is replaced. */
-void rbtrend_record_fullscreen_pass(
+ * pipeline), CRGPU_LOAD_OP_DONT_CARE when every texel is replaced. Returns
+ * the draw's result (Carrottus GPU's checks of what is bound, cards S55 and
+ * S56): CR_SUCCESS, or the refusal, nothing drawn. The same of each
+ * variant below. */
+CR_RESULT rbtrend_record_fullscreen_pass(
     crgpu_command_list cmd,
     rbtrend_graphics_pipeline pipeline,
     crgpu_image_view target,
@@ -243,7 +246,7 @@ void rbtrend_record_fullscreen_pass(
 /* As rbtrend_record_fullscreen_pass, with [set_count] sets at slots 0 on (a
  * NULL one left unbound, for a pipeline that declares none there), each read
  * at its copy for [frame] where it is a set of buffer sets. */
-void rbtrend_record_fullscreen_pass_sets(
+CR_RESULT rbtrend_record_fullscreen_pass_sets(
     crgpu_command_list cmd,
     rbtrend_graphics_pipeline pipeline,
     crgpu_image_view target,
@@ -259,7 +262,7 @@ void rbtrend_record_fullscreen_pass_sets(
 /* As rbtrend_record_fullscreen_pass_sets, drawn only inside [region] (x, y,
  * width, height in texels, inside the target), by the pass's scissor: with
  * CRGPU_LOAD_OP_LOAD, the target outside it keeps what it held. */
-void rbtrend_record_fullscreen_pass_region(
+CR_RESULT rbtrend_record_fullscreen_pass_region(
     crgpu_command_list cmd,
     rbtrend_graphics_pipeline pipeline,
     crgpu_image_view target,
@@ -276,7 +279,7 @@ void rbtrend_record_fullscreen_pass_region(
 /* As rbtrend_record_fullscreen_pass_sets, into [target_count] targets at
  * once (at most CRGPU_MAX_COLOR_ATTACHMENTS), each a view [width] by
  * [height], for a pipeline that renders as many. */
-void rbtrend_record_fullscreen_pass_targets(
+CR_RESULT rbtrend_record_fullscreen_pass_targets(
     crgpu_command_list cmd,
     rbtrend_graphics_pipeline pipeline,
     const crgpu_image_view *targets,

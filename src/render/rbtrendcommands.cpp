@@ -69,6 +69,13 @@ bool rbtrend_report(rbtrend_instance instance, RBT_RESULT result, const char *fo
 	return false;
 }
 
+bool rbtrend_cmd_recorded(rbtrend_command_list cmd_list, CR_RESULT sr, const char *what) {
+	if (!CR_FAILED(sr))
+		return true;
+	cmd_list->gpu_call_refused = true;
+	return rbtrend_cmd_report(cmd_list, rbtrend_result_from_cr(sr), "%s: Carrottus GPU refused a draw or dispatch (%s)", what, cr_result_str(sr));
+}
+
 /* For the length of a compile or submit of [cmd_list]: what fails in it is
  * reported to [error] (rbtrend_cmd_report, rbtrend_report). */
 struct rbtrend_cmd_report_scope {
@@ -2547,8 +2554,9 @@ static bool rbtrend_cmd_draw_fitted(
 	const bool whole                 = to.x == 0 && to.y == 0 && to.width == width && to.height == height;
 	const uint32_t region[4]         = {to.x, to.y, to.width, to.height};
 	const rbtrend_binding_set sets[1] = {set};
-	rbtrend_record_fullscreen_pass_region(cmd_list->cmd_list, pipeline, target, width, height, region,
-	                                     whole ? CRGPU_LOAD_OP_DONT_CARE : CRGPU_LOAD_OP_LOAD, sets, 1, 0, &params, sizeof(params));
+	if (!rbtrend_cmd_recorded(cmd_list, rbtrend_record_fullscreen_pass_region(cmd_list->cmd_list, pipeline, target, width, height, region,
+	                                     whole ? CRGPU_LOAD_OP_DONT_CARE : CRGPU_LOAD_OP_LOAD, sets, 1, 0, &params, sizeof(params)), "DRAW_TEXTURE"))
+		return false;
 	return true;
 }
 
@@ -3505,8 +3513,9 @@ static bool rbtrend_cmd_generate_mips(
 			// A barrier whether or not it is there already, as for a pass's
 			// targets.
 			rbtrend_cmd_transition_range(cmd_list, one, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, false);
-			rbtrend_record_mip_pass(cmd_list->cmd_list, pipeline, chain->steps[(size_t)layer * levels + i], chain->filter, rbtrend_mip_size(texture->desc.width, mip),
-			                       rbtrend_mip_size(texture->desc.height, mip));
+			if (!rbtrend_cmd_recorded(cmd_list, rbtrend_record_mip_pass(cmd_list->cmd_list, pipeline, chain->steps[(size_t)layer * levels + i], chain->filter, rbtrend_mip_size(texture->desc.width, mip),
+			                       rbtrend_mip_size(texture->desc.height, mip)), "GENERATE_MIPS"))
+				return false;
 			rbtrend_cmd_transition_range(cmd_list, one, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY, false);
 		}
 	}
@@ -3600,11 +3609,13 @@ static bool rbtrend_cmd_bloom(rbtrend_command_list cmd_list, const RBTREND_COMMA
 		set_target(level_width(level), level_height(level));
 		if (level == 0) {
 			const rbtrend_binding_set sets[2] = {source_set, mask_set};
-			rbtrend_record_fullscreen_pass_sets(cmd, prefilter, target->image_view, level_width(0), level_height(0), CRGPU_LOAD_OP_DONT_CARE, sets, 2,
-			                                   cmd_list->compiled_frame, &params, sizeof(params));
-		} else
-			rbtrend_record_fullscreen_pass(cmd, downsample, target->image_view, level_width(level), level_height(level), CRGPU_LOAD_OP_DONT_CARE,
-			                              chain->level_sources[level - 1]->bloom_set, nullptr, 0);
+			if (!rbtrend_cmd_recorded(cmd_list, rbtrend_record_fullscreen_pass_sets(cmd, prefilter, target->image_view, level_width(0), level_height(0), CRGPU_LOAD_OP_DONT_CARE, sets, 2,
+			                                   cmd_list->compiled_frame, &params, sizeof(params)), "BLOOM"))
+				return false;
+		} else if (!rbtrend_cmd_recorded(cmd_list, rbtrend_record_fullscreen_pass(cmd, downsample, target->image_view, level_width(level), level_height(level), CRGPU_LOAD_OP_DONT_CARE,
+			                              chain->level_sources[level - 1]->bloom_set, nullptr, 0), "BLOOM")) {
+			return false;
+		}
 		rbtrend_cmd_transition_view(cmd_list, target, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
 	}
 	// Up: each level added into the one above, from the smallest.
@@ -3612,8 +3623,9 @@ static bool rbtrend_cmd_bloom(rbtrend_command_list cmd_list, const RBTREND_COMMA
 		rbtrend_texture_view target = chain->level_targets[level - 1];
 		rbtrend_cmd_transition_view(cmd_list, target, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 		set_target(level_width(level - 1), level_height(level - 1));
-		rbtrend_record_fullscreen_pass(cmd, upsample, target->image_view, level_width(level - 1), level_height(level - 1), CRGPU_LOAD_OP_LOAD,
-		                              chain->level_sources[level]->bloom_set, &params, sizeof(params));
+		if (!rbtrend_cmd_recorded(cmd_list, rbtrend_record_fullscreen_pass(cmd, upsample, target->image_view, level_width(level - 1), level_height(level - 1), CRGPU_LOAD_OP_LOAD,
+		                              chain->level_sources[level]->bloom_set, &params, sizeof(params)), "BLOOM"))
+			return false;
 		rbtrend_cmd_transition_view(cmd_list, target, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
 	}
 	// Onto the target, at its own size: the size of the mip its view is of.
@@ -3624,8 +3636,9 @@ static bool rbtrend_cmd_bloom(rbtrend_command_list cmd_list, const RBTREND_COMMA
 	rbtrend_cmd_transition_view(cmd_list, p._target, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	set_target(target_width, target_height);
 	const rbtrend_binding_set composite_sets[2] = {chain->level_sources[0]->bloom_set, dirt_set};
-	rbtrend_record_fullscreen_pass_sets(cmd, composite, p._target->image_view, target_width, target_height, CRGPU_LOAD_OP_LOAD, composite_sets, 2,
-	                                   cmd_list->compiled_frame, &params, sizeof(params));
+	if (!rbtrend_cmd_recorded(cmd_list, rbtrend_record_fullscreen_pass_sets(cmd, composite, p._target->image_view, target_width, target_height, CRGPU_LOAD_OP_LOAD, composite_sets, 2,
+	                                   cmd_list->compiled_frame, &params, sizeof(params)), "BLOOM"))
+		return false;
 	return true;
 }
 
@@ -3667,8 +3680,8 @@ static bool rbtrend_cmd_use_material(rbtrend_command_list cmd_list, rbtrend_mate
 static void rbtrend_cmd_own_pass(rbtrend_command_list cmd_list, rbtrend_graphics_pipeline pipeline, rbtrend_texture_view target, uint32_t width,
                                 uint32_t height, const rbtrend_binding_set *sets, uint32_t set_count, const void *push, uint32_t push_size) {
 	rbtrend_cmd_transition_view(cmd_list, target, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	rbtrend_record_fullscreen_pass_sets(cmd_list->cmd_list, pipeline, target->image_view, width, height, CRGPU_LOAD_OP_DONT_CARE, sets,
-	                                   set_count, cmd_list->compiled_frame, push, push_size);
+	rbtrend_cmd_recorded(cmd_list, rbtrend_record_fullscreen_pass_sets(cmd_list->cmd_list, pipeline, target->image_view, width, height, CRGPU_LOAD_OP_DONT_CARE, sets,
+	                                   set_count, cmd_list->compiled_frame, push, push_size), "a pass of Rend's own");
 	rbtrend_cmd_transition_view(cmd_list, target, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
 }
 
@@ -3680,8 +3693,8 @@ static void rbtrend_cmd_own_pass_two(rbtrend_command_list cmd_list, rbtrend_grap
 	rbtrend_cmd_transition_view(cmd_list, first, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	rbtrend_cmd_transition_view(cmd_list, second, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	const crgpu_image_view targets[2] = {first->image_view, second->image_view};
-	rbtrend_record_fullscreen_pass_targets(cmd_list->cmd_list, pipeline, targets, 2, width, height, CRGPU_LOAD_OP_DONT_CARE, sets, set_count,
-	                                      cmd_list->compiled_frame, push, push_size);
+	rbtrend_cmd_recorded(cmd_list, rbtrend_record_fullscreen_pass_targets(cmd_list->cmd_list, pipeline, targets, 2, width, height, CRGPU_LOAD_OP_DONT_CARE, sets, set_count,
+	                                      cmd_list->compiled_frame, push, push_size), "a pass of Rend's own");
 	rbtrend_cmd_transition_view(cmd_list, first, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
 	rbtrend_cmd_transition_view(cmd_list, second, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
 }
@@ -3731,14 +3744,16 @@ static bool rbtrend_cmd_blur(rbtrend_command_list cmd_list, const RBTREND_COMMAN
 	rbtrend_cmd_transition_view(cmd_list, between_target, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	params.step[0] = 1.0f / (float)width;
 	params.step[1] = 0.0f;
-	rbtrend_record_fullscreen_pass(cmd_list->cmd_list, across, between_target->image_view, width, height, CRGPU_LOAD_OP_DONT_CARE, source_set, &params,
-	                              sizeof(params));
+	if (!rbtrend_cmd_recorded(cmd_list, rbtrend_record_fullscreen_pass(cmd_list->cmd_list, across, between_target->image_view, width, height, CRGPU_LOAD_OP_DONT_CARE, source_set, &params,
+	                              sizeof(params)), "BLUR"))
+		return false;
 	rbtrend_cmd_transition_view(cmd_list, between_target, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
 	rbtrend_cmd_transition_view(cmd_list, p._target, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 	params.step[0] = 0.0f;
 	params.step[1] = 1.0f / (float)height;
-	rbtrend_record_fullscreen_pass(cmd_list->cmd_list, down, p._target->image_view, width, height, CRGPU_LOAD_OP_DONT_CARE, between_set, &params,
-	                              sizeof(params));
+	if (!rbtrend_cmd_recorded(cmd_list, rbtrend_record_fullscreen_pass(cmd_list->cmd_list, down, p._target->image_view, width, height, CRGPU_LOAD_OP_DONT_CARE, between_set, &params,
+	                              sizeof(params)), "BLUR"))
+		return false;
 	return true;
 }
 
@@ -3788,18 +3803,22 @@ static bool rbtrend_cmd_outline(rbtrend_command_list cmd_list, const RBTREND_COM
 	params.target_size[0] = (float)width;
 	params.target_size[1] = (float)height;
 	params.width          = p._width;
-	// One pass into [to] from [from_set], its places left readable.
+	// One pass into [to] from [from_set], its places left readable; false,
+	// reported, if its draw was refused.
 	auto flood_pass = [&](uint32_t to, rbtrend_binding_set from_set) {
 		rbtrend_texture_view target = places[to]->level_targets[0];
 		rbtrend_cmd_transition_view(cmd_list, target, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-		rbtrend_record_fullscreen_pass(cmd_list->cmd_list, flood, target->image_view, width, height, CRGPU_LOAD_OP_DONT_CARE, from_set, &params,
-		                              sizeof(params));
+		if (!rbtrend_cmd_recorded(cmd_list, rbtrend_record_fullscreen_pass(cmd_list->cmd_list, flood, target->image_view, width, height, CRGPU_LOAD_OP_DONT_CARE, from_set, &params,
+		                              sizeof(params)), "OUTLINE"))
+			return false;
 		rbtrend_cmd_transition_view(cmd_list, target, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY);
+		return true;
 	};
 
 	rbtrend_cmd_transition_range(cmd_list, mask, CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY, true);
 	params.mode = RBTREND_OUTLINE_MODE_SEED;
-	flood_pass(0, mask_set);
+	if (!flood_pass(0, mask_set))
+		return false;
 	// A jump of k carries a place 2k - 1 texels at most, through every jump
 	// after it: the first reaches the farthest centre the outline covers,
 	// _width + 1 off. The extra jump of 1 at the end mends most of what a
@@ -3812,19 +3831,22 @@ static bool rbtrend_cmd_outline(rbtrend_command_list cmd_list, const RBTREND_COM
 	params.mode      = RBTREND_OUTLINE_MODE_JUMP;
 	for (uint32_t jump = first;; jump /= 2) {
 		params.jump = (float)jump;
-		flood_pass(1 - current, place_set[current]);
+		if (!flood_pass(1 - current, place_set[current]))
+			return false;
 		current = 1 - current;
 		if (jump == 1)
 			break;
 	}
 	params.jump = 1.0f;
-	flood_pass(1 - current, place_set[current]);
+	if (!flood_pass(1 - current, place_set[current]))
+		return false;
 	current = 1 - current;
 
 	params.mode = RBTREND_OUTLINE_MODE_COMPOSITE;
 	rbtrend_cmd_transition_view(cmd_list, p._target, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	rbtrend_record_fullscreen_pass(cmd_list->cmd_list, draw, p._target->image_view, width, height, CRGPU_LOAD_OP_LOAD, place_set[current], &params,
-	                              sizeof(params));
+	if (!rbtrend_cmd_recorded(cmd_list, rbtrend_record_fullscreen_pass(cmd_list->cmd_list, draw, p._target->image_view, width, height, CRGPU_LOAD_OP_LOAD, place_set[current], &params,
+	                              sizeof(params)), "OUTLINE"))
+		return false;
 	return true;
 }
 
@@ -3870,8 +3892,9 @@ static bool rbtrend_cmd_tone_map(rbtrend_command_list cmd_list, const RBTREND_CO
 	else
 		rbtrend_cmd_transition_range(cmd_list, rbtrend_texture_view_range(exposure), CRGPU_IMAGE_LAYOUT_SHADER_READ_ONLY, true);
 	rbtrend_cmd_transition_view(cmd_list, p._target, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	rbtrend_record_fullscreen_pass_sets(cmd_list->cmd_list, pipeline, p._target->image_view, width, height, CRGPU_LOAD_OP_DONT_CARE, sets, 2,
-	                                   cmd_list->compiled_frame, &params, sizeof(params));
+	if (!rbtrend_cmd_recorded(cmd_list, rbtrend_record_fullscreen_pass_sets(cmd_list->cmd_list, pipeline, p._target->image_view, width, height, CRGPU_LOAD_OP_DONT_CARE, sets, 2,
+	                                   cmd_list->compiled_frame, &params, sizeof(params)), "TONE_MAP"))
+		return false;
 	return true;
 }
 
@@ -4237,7 +4260,8 @@ static bool rbtrend_cmd_auto_exposure(rbtrend_command_list cmd_list, const RBTRE
 			hp.clear = clear;
 			crgpu_command_list_push_compute_constants(cmd, count->pipeline, 0, sizeof(hp), &hp);
 			const uint32_t groups = clear ? 1u : (RBTREND_EXPOSURE_LUMINANCE_SIZE + 15u) / 16u;
-			crgpu_command_list_dispatch(cmd, groups, groups, 1);
+			if (!rbtrend_cmd_recorded(cmd_list, crgpu_command_list_dispatch(cmd, groups, groups, 1), "AUTO_EXPOSURE"))
+				return false;
 			if (!clear)
 				break;
 		}
@@ -4491,7 +4515,8 @@ static bool rbtrend_cmd_rt_tlas_group(rbtrend_command_list cmd_list, size_t firs
 		params.count         = set.instance_count;
 		params.instance_size = rt->instance_layout.size;
 		crgpu_command_list_push_compute_constants(cmd, writer->pipeline, 0, sizeof(params), &params);
-		crgpu_command_list_dispatch(cmd, (set.instance_count + RBTREND_RT_WRITER_GROUP - 1) / RBTREND_RT_WRITER_GROUP, 1, 1);
+		if (!rbtrend_cmd_recorded(cmd_list, crgpu_command_list_dispatch(cmd, (set.instance_count + RBTREND_RT_WRITER_GROUP - 1) / RBTREND_RT_WRITER_GROUP, 1, 1), "BUILD_TLAS's instance writer"))
+			return false;
 	}
 	// The builds, over each set's count and the BLASes its set named at the
 	// seal (residency, D6), each TLAS's from its own array.
@@ -4961,8 +4986,7 @@ static bool rbtrend_cmd_rt_dispatch(rbtrend_command_list cmd_list, rbtrend_compu
 	for (uint32_t slot = 0; slot < 3; ++slot)
 		crgpu_command_list_bind_compute_descriptor_sets(cmd, pipeline->pipeline, slot, &sets[slot]->sets[rbtrend_binding_set_frame_slot(sets[slot], cmd_list->compiled_frame)], 1);
 	crgpu_command_list_push_compute_constants(cmd, pipeline->pipeline, 0, push_size, push);
-	crgpu_command_list_dispatch(cmd, groups_x, groups_y, 1);
-	return true;
+	return rbtrend_cmd_recorded(cmd_list, crgpu_command_list_dispatch(cmd, groups_x, groups_y, 1), "a traced pass");
 }
 
 /* LIT_SHADOW_MASK, outside a pass (T9): the mask traced over the depth and
@@ -5062,8 +5086,7 @@ static bool rbtrend_cmd_own_dispatch(rbtrend_command_list cmd_list, rbtrend_comp
 		crgpu_command_list_bind_compute_descriptor_sets(cmd, pipeline->pipeline, slot, &sets[slot]->sets[rbtrend_binding_set_frame_slot(sets[slot], cmd_list->compiled_frame)], 1);
 	if (push_size > 0)
 		crgpu_command_list_push_compute_constants(cmd, pipeline->pipeline, 0, push_size, push);
-	crgpu_command_list_dispatch(cmd, groups_x, groups_y, groups_z);
-	return true;
+	return rbtrend_cmd_recorded(cmd_list, crgpu_command_list_dispatch(cmd, groups_x, groups_y, groups_z), "a dispatch of Rend's own");
 }
 
 /* What every reflection command needs of its views and scene before it is
@@ -5287,8 +5310,9 @@ static bool rbtrend_cmd_lit_reflect(rbtrend_command_list cmd_list, const RBTREND
 	params.target_size[1] = (float)height;
 	params.reversed       = rbtrend_lit_scene_depth_reversed(p._scene) ? 1u : 0u;
 	rbtrend_cmd_transition_view(cmd_list, p._target, CRGPU_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
-	rbtrend_record_fullscreen_pass_sets(cmd_list->cmd_list, pipeline, p._target->image_view, width, height, CRGPU_LOAD_OP_LOAD, sets, 2,
-	                                   cmd_list->compiled_frame, &params, sizeof(params));
+	if (!rbtrend_cmd_recorded(cmd_list, rbtrend_record_fullscreen_pass_sets(cmd_list->cmd_list, pipeline, p._target->image_view, width, height, CRGPU_LOAD_OP_LOAD, sets, 2,
+	                                   cmd_list->compiled_frame, &params, sizeof(params)), "LIT_REFLECT"))
+		return false;
 	return true;
 }
 
@@ -5569,7 +5593,7 @@ static bool rbtrend_cmd_lit_atmosphere_shells(rbtrend_command_list cmd_list, con
 		scissor.height = (float)region[3];
 		crgpu_command_list_set_scissor_rects(cmd, 0, 1, &scissor);
 		crgpu_command_list_push_graphics_constants(cmd, pipeline->pipeline, 0, sizeof(params), &params);
-		crgpu_command_list_draw(cmd, 3, 0);
+		rbtrend_cmd_recorded(cmd_list, crgpu_command_list_draw(cmd, 3, 0), "LIT_ATMOSPHERE's shells");
 	}
 	crgpu_command_list_end_rendering(cmd);
 	return true;
@@ -5810,7 +5834,7 @@ static bool rbtrend_cmd_lit_fog(rbtrend_command_list cmd_list, const RBTREND_COM
 	ap.range[3] = slices;
 	ap.flags[0] = rbtrend_lit_scene_depth_reversed(scene) ? 1u : 0u;
 	crgpu_command_list_push_graphics_constants(cmd, apply->pipeline, 0, sizeof(ap), &ap);
-	crgpu_command_list_draw(cmd, 3, 0);
+	rbtrend_cmd_recorded(cmd_list, crgpu_command_list_draw(cmd, 3, 0), "LIT_FOG");
 	crgpu_command_list_end_rendering(cmd);
 
 	// What the next frame's history is read with.
@@ -6129,7 +6153,7 @@ static bool rbtrend_cmd_lit_clouds(rbtrend_command_list cmd_list, const RBTREND_
 	cp.sizes[1] = hh;
 	cp.sizes[2] = reversed ? 1u : 0u;
 	crgpu_command_list_push_graphics_constants(cmd, composite->pipeline, 0, sizeof(cp), &cp);
-	crgpu_command_list_draw(cmd, 3, 0);
+	rbtrend_cmd_recorded(cmd_list, crgpu_command_list_draw(cmd, 3, 0), "LIT_CLOUDS");
 	crgpu_command_list_end_rendering(cmd);
 
 	// What the next frame's history is read with.
@@ -6325,7 +6349,8 @@ static bool rbtrend_cmd_particles_stage(rbtrend_command_list cmd_list, rbtrend_c
 			x = (capacity + RBTREND_PARTICLES_STEP_GROUP - 1) / RBTREND_PARTICLES_STEP_GROUP;
 		else if (stage == RBTREND_PARTICLES_STAGE_SPAWN)
 			x = ((steps[i]._spawn_count < capacity ? steps[i]._spawn_count : capacity) + RBTREND_PARTICLES_STEP_GROUP - 1) / RBTREND_PARTICLES_STEP_GROUP;
-		crgpu_command_list_dispatch(cmd, x, 1, 1);
+		if (!rbtrend_cmd_recorded(cmd_list, crgpu_command_list_dispatch(cmd, x, 1, 1), "PARTICLES_STEP"))
+			return false;
 	}
 	return true;
 }
@@ -6460,11 +6485,14 @@ static bool rbtrend_cmd_draw_particles(rbtrend_command_list cmd_list, const RBTR
 	rbtrend_buffer_store *arguments = &particles->arguments->parts[0].store;
 	rbtrend_cmd_use_store(cmd_list, arguments);
 	if (mesh)
-		crgpu_command_list_draw_indexed_indirect(cmd_list->cmd_list, arguments->buffer, RBTREND_PARTICLES_ARGS_DRAW_INDEXED, 1,
-		                                         (uint32_t)sizeof(crgpu_draw_indexed_indirect_args));
-	else
-		crgpu_command_list_draw_indirect(cmd_list->cmd_list, arguments->buffer, RBTREND_PARTICLES_ARGS_DRAW, 1, (uint32_t)sizeof(crgpu_draw_indirect_args));
-	return true;
+		return rbtrend_cmd_recorded(cmd_list,
+		                            crgpu_command_list_draw_indexed_indirect(cmd_list->cmd_list, arguments->buffer, RBTREND_PARTICLES_ARGS_DRAW_INDEXED, 1,
+		                                                                     (uint32_t)sizeof(crgpu_draw_indexed_indirect_args)),
+		                            "DRAW_PARTICLES");
+	return rbtrend_cmd_recorded(cmd_list,
+	                            crgpu_command_list_draw_indirect(cmd_list->cmd_list, arguments->buffer, RBTREND_PARTICLES_ARGS_DRAW, 1,
+	                                                             (uint32_t)sizeof(crgpu_draw_indirect_args)),
+	                            "DRAW_PARTICLES");
 }
 
 /* LIT_PATH_TRACE, outside a pass (T10, T11): the TLAS's emitter table built
@@ -6527,7 +6555,8 @@ static bool rbtrend_cmd_rt_path_trace(rbtrend_command_list cmd_list, const RBTRE
 		params.count          = tlas->built_count;
 		params.material_count = tlas->max_materials;
 		crgpu_command_list_push_compute_constants(cmd, emitters->pipeline, 0, sizeof(params), &params);
-		crgpu_command_list_dispatch(cmd, 1, 1, 1);
+		if (!rbtrend_cmd_recorded(cmd_list, crgpu_command_list_dispatch(cmd, 1, 1, 1), "RT_PATH_TRACE's emitters"))
+			return false;
 		tlas->emitters_pending_content = tlas->content_version;
 		tlas->emitters_pending_lit     = rt->lit_version;
 		tlas->emitters_pending_list    = cmd_list;
@@ -6622,8 +6651,7 @@ static bool rbtrend_cmd_lit_cull_lights(rbtrend_command_list cmd_list, const RBT
 		crgpu_command_list_bind_compute_descriptor_sets(cmd, pipeline->pipeline, slot,
 		                                         &sets[slot]->sets[rbtrend_binding_set_frame_slot(sets[slot], cmd_list->compiled_frame)], 1);
 	const uint32_t count = scene->block.tiles_x * scene->block.tiles_y;
-	crgpu_command_list_dispatch(cmd, (count + 63) / 64, 1, 1);
-	return true;
+	return rbtrend_cmd_recorded(cmd_list, crgpu_command_list_dispatch(cmd, (count + 63) / 64, 1, 1), "LIT_CULL_LIGHTS");
 }
 
 /* For each lit scene [cmd_list] binds, at the top of the list:
@@ -6721,7 +6749,8 @@ static bool rbtrend_cmd_prepare_lit_scenes(rbtrend_command_list cmd_list) {
 			crgpu_command_list_bind_compute_descriptor_sets(cmd_list->cmd_list, pipeline->pipeline, 0,
 			                                         &set->sets[rbtrend_binding_set_frame_slot(set, cmd_list->compiled_frame)], 1);
 			const uint32_t count = scene->block.tiles_x * scene->block.tiles_y;
-			crgpu_command_list_dispatch(cmd_list->cmd_list, (count + 63) / 64, 1, 1);
+			if (!rbtrend_cmd_recorded(cmd_list, crgpu_command_list_dispatch(cmd_list->cmd_list, (count + 63) / 64, 1, 1), "a lit scene's light culling"))
+				return false;
 		}
 	}
 	return true;
@@ -6953,6 +6982,7 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 
 	crgpu_command_list cmd = cmd_list->cmd_list;
 	crgpu_command_list_begin(cmd);
+	cmd_list->gpu_call_refused = false;
 	bool ok = false;
 
 	/* Whether a BEGIN_RENDERING pass is currently open. */
@@ -7209,7 +7239,7 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 					ok = false;
 					break;
 				}
-				crgpu_command_list_dispatch(cmd, p._group_count_x, p._group_count_y, p._group_count_z);
+				ok = rbtrend_cmd_recorded(cmd_list, crgpu_command_list_dispatch(cmd, p._group_count_x, p._group_count_y, p._group_count_z), "DISPATCH");
 				break;
 			}
 			case RBTREND_COMMAND_PRESENT_TEXTURE: {
@@ -7226,24 +7256,30 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 			}
 			case RBTREND_COMMAND_DRAW: {
 				const auto &p = command._params._draw;
-				crgpu_command_list_draw(cmd, p._vertex_count, p._start_vertex_location);
+				ok = rbtrend_cmd_recorded(cmd_list, crgpu_command_list_draw(cmd, p._vertex_count, p._start_vertex_location), "DRAW");
 				break;
 			}
 			case RBTREND_COMMAND_DRAW_INDEXED: {
 				const auto &p = command._params._draw_indexed;
-				crgpu_command_list_draw_indexed(cmd, p._index_count, p._start_index_location, p._base_vertex_location);
+				ok = rbtrend_cmd_recorded(cmd_list, crgpu_command_list_draw_indexed(cmd, p._index_count, p._start_index_location, p._base_vertex_location),
+				                          "DRAW_INDEXED");
 				break;
 			}
 			case RBTREND_COMMAND_DRAW_INSTANCED: {
 				const auto &p = command._params._draw_instanced;
-				crgpu_command_list_draw_instanced(cmd, p._vertex_count_per_instance, p._instance_count, p._start_vertex_location, p._start_instance_location);
+				ok = rbtrend_cmd_recorded(
+				    cmd_list,
+				    crgpu_command_list_draw_instanced(cmd, p._vertex_count_per_instance, p._instance_count, p._start_vertex_location, p._start_instance_location),
+				    "DRAW_INSTANCED");
 				break;
 			}
 			case RBTREND_COMMAND_DRAW_INSTANCED_INDEXED: {
 				const auto &p = command._params._draw_indexed_instanced;
-				crgpu_command_list_draw_indexed_instanced(
-				    cmd, p._index_count_per_instance, p._instance_count, p._start_index_location, p._base_vertex_location,
-				    p._start_instance_location);
+				ok = rbtrend_cmd_recorded(cmd_list,
+				                          crgpu_command_list_draw_indexed_instanced(cmd, p._index_count_per_instance, p._instance_count,
+				                                                                    p._start_index_location, p._base_vertex_location,
+				                                                                    p._start_instance_location),
+				                          "DRAW_INSTANCED_INDEXED");
 				break;
 			}
 			case RBTREND_COMMAND_DRAW_INDIRECT: {
@@ -7256,9 +7292,10 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 				// a Carrottus GPU call with more records nothing.
 				const uint32_t most = cmd_list->instance->max_draw_indirect_count;
 				uint64_t offset     = p._offset;
-				for (uint32_t left = p._draw_count; left > 0;) {
+				for (uint32_t left = p._draw_count; left > 0 && ok;) {
 					const uint32_t count = std::min(most, left);
-					crgpu_command_list_draw_indirect(cmd, arguments->store.buffer, offset, count, p._stride);
+					ok = rbtrend_cmd_recorded(cmd_list, crgpu_command_list_draw_indirect(cmd, arguments->store.buffer, offset, count, p._stride),
+					                          "DRAW_INDIRECT");
 					offset += (uint64_t)count * p._stride;
 					left -= count;
 				}
@@ -7270,9 +7307,10 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 				rbtrend_cmd_use_store(cmd_list, &arguments->store);
 				const uint32_t most = cmd_list->instance->max_draw_indirect_count;
 				uint64_t offset     = p._offset;
-				for (uint32_t left = p._draw_count; left > 0;) {
+				for (uint32_t left = p._draw_count; left > 0 && ok;) {
 					const uint32_t count = std::min(most, left);
-					crgpu_command_list_draw_indexed_indirect(cmd, arguments->store.buffer, offset, count, p._stride);
+					ok = rbtrend_cmd_recorded(cmd_list, crgpu_command_list_draw_indexed_indirect(cmd, arguments->store.buffer, offset, count, p._stride),
+					                          "DRAW_INDEXED_INDIRECT");
 					offset += (uint64_t)count * p._stride;
 					left -= count;
 				}
@@ -7281,7 +7319,8 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 			case RBTREND_COMMAND_DISPATCH_MESH: {
 	#if CRGPU_EXT_MESH_SHADING
 				const auto &p = command._params._dispatch_mesh;
-				crgpu_command_list_dispatch_mesh(cmd, p._group_count_x, p._group_count_y, p._group_count_z);
+				ok = rbtrend_cmd_recorded(cmd_list, crgpu_command_list_dispatch_mesh(cmd, p._group_count_x, p._group_count_y, p._group_count_z),
+				                          "DISPATCH_MESH");
 	#else
 				// No mesh shader pipeline can exist in such a build, so the
 				// pipeline check above has already refused this.
@@ -7680,6 +7719,10 @@ RBT_RESULT rbtrend_command_list_compile(rbtrend_command_list cmd_list, RBTREND_E
 	}
 
 	crgpu_command_list_end(cmd);
+	// A draw or dispatch refused where its caller carried on (a pass of
+	// Rend's own): reported already, and the compile fails.
+	if (cmd_list->gpu_call_refused)
+		ok = false;
 	if (ok)
 		ok = rbtrend_cmd_list_enlist(cmd_list);
 	if (!ok) {

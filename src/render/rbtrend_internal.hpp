@@ -389,6 +389,13 @@ inline uint64_t rbtrend_instance_next_serial(rbtrend_instance instance) {
  * next compile to report. Each returns false, for a `return` in a check. */
 bool rbtrend_cmd_report(rbtrend_command_list cmd_list, RBT_RESULT result, const char *format, ...) RBTREND_PRINTF_FORMAT(3, 4);
 
+/* A Carrottus GPU draw's or dispatch's result [sr], recorded for [what] (a
+ * command's name, or the part of Rend recording it): true if it was
+ * recorded; otherwise reported as rbtrend_cmd_report does, the list marked so
+ * its compile fails at its end, and false. A refused call records nothing,
+ * so a caller in the middle of a pass may carry on to its end. */
+bool rbtrend_cmd_recorded(rbtrend_command_list cmd_list, CR_RESULT sr, const char *what);
+
 /* As rbtrend_cmd_report, from code that has the instance and not the list:
  * the list being compiled or submitted on [instance], which one caller at a
  * time compiles or submits (rbtrendcontext.h, "Threads"); with none, nothing
@@ -985,6 +992,9 @@ typedef struct rbtrend_command_list_t {
 	RBTREND_ERROR *report{nullptr};
 	RBT_RESULT report_result{RBT_RESULT_OK};
 	uint32_t report_send{UINT32_MAX};
+	/* A Carrottus GPU draw or dispatch the compile recorded was refused
+	 * (rbtrend_cmd_recorded): the compile fails at its end. */
+	bool gpu_call_refused{false};
 
 	/* The layout transitions of the last compile, one entry for each mip of
 	 * each layer of each texture the list uses. Compiling never touches a

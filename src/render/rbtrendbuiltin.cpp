@@ -482,7 +482,7 @@ rbtrend_binding_set rbtrend_texture_view_bloom_set(rbtrend_texture_view view) {
 	return view->bloom_set;
 }
 
-void rbtrend_record_fullscreen_pass_sets(
+CR_RESULT rbtrend_record_fullscreen_pass_sets(
     crgpu_command_list cmd,
     rbtrend_graphics_pipeline pipeline,
     crgpu_image_view target,
@@ -495,13 +495,13 @@ void rbtrend_record_fullscreen_pass_sets(
     const void *push,
     uint32_t push_size) {
 	const uint32_t whole[4] = {0, 0, width, height};
-	rbtrend_record_fullscreen_pass_region(cmd, pipeline, target, width, height, whole, load_op, sets, set_count, frame, push, push_size);
+	return rbtrend_record_fullscreen_pass_region(cmd, pipeline, target, width, height, whole, load_op, sets, set_count, frame, push, push_size);
 }
 
 // The pass of rbtrend_record_fullscreen_pass_region and
 // rbtrend_record_fullscreen_pass_targets: [target_count] targets, drawn
 // inside [region].
-static void rbtrend_record_fullscreen_pass_into(
+static CR_RESULT rbtrend_record_fullscreen_pass_into(
     crgpu_command_list cmd,
     rbtrend_graphics_pipeline pipeline,
     const crgpu_image_view *targets,
@@ -543,11 +543,12 @@ static void rbtrend_record_fullscreen_pass_into(
 			crgpu_command_list_bind_graphics_descriptor_sets(cmd, pipeline->pipeline, i, &sets[i]->sets[rbtrend_binding_set_frame_slot(sets[i], frame)], 1);
 	if (push)
 		crgpu_command_list_push_graphics_constants(cmd, pipeline->pipeline, 0, push_size, push);
-	crgpu_command_list_draw(cmd, 3, 0);
+	const CR_RESULT drawn = crgpu_command_list_draw(cmd, 3, 0);
 	crgpu_command_list_end_rendering(cmd);
+	return drawn;
 }
 
-void rbtrend_record_fullscreen_pass_region(
+CR_RESULT rbtrend_record_fullscreen_pass_region(
     crgpu_command_list cmd,
     rbtrend_graphics_pipeline pipeline,
     crgpu_image_view target,
@@ -560,10 +561,10 @@ void rbtrend_record_fullscreen_pass_region(
     uint32_t frame,
     const void *push,
     uint32_t push_size) {
-	rbtrend_record_fullscreen_pass_into(cmd, pipeline, &target, 1, width, height, region, load_op, sets, set_count, frame, push, push_size);
+	return rbtrend_record_fullscreen_pass_into(cmd, pipeline, &target, 1, width, height, region, load_op, sets, set_count, frame, push, push_size);
 }
 
-void rbtrend_record_fullscreen_pass_targets(
+CR_RESULT rbtrend_record_fullscreen_pass_targets(
     crgpu_command_list cmd,
     rbtrend_graphics_pipeline pipeline,
     const crgpu_image_view *targets,
@@ -577,10 +578,10 @@ void rbtrend_record_fullscreen_pass_targets(
     const void *push,
     uint32_t push_size) {
 	const uint32_t whole[4] = {0, 0, width, height};
-	rbtrend_record_fullscreen_pass_into(cmd, pipeline, targets, target_count, width, height, whole, load_op, sets, set_count, frame, push, push_size);
+	return rbtrend_record_fullscreen_pass_into(cmd, pipeline, targets, target_count, width, height, whole, load_op, sets, set_count, frame, push, push_size);
 }
 
-void rbtrend_record_fullscreen_pass(
+CR_RESULT rbtrend_record_fullscreen_pass(
     crgpu_command_list cmd,
     rbtrend_graphics_pipeline pipeline,
     crgpu_image_view target,
@@ -590,7 +591,7 @@ void rbtrend_record_fullscreen_pass(
     rbtrend_binding_set set,
     const void *push,
     uint32_t push_size) {
-	rbtrend_record_fullscreen_pass_sets(cmd, pipeline, target, width, height, load_op, &set, 1, 0, push, push_size);
+	return rbtrend_record_fullscreen_pass_sets(cmd, pipeline, target, width, height, load_op, &set, 1, 0, push, push_size);
 }
 
 void rbtrend_builtins_destroy(rbtrend_instance instance) {

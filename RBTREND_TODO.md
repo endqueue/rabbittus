@@ -7796,3 +7796,43 @@ chain's step 07, `../prompts/owed_builds_07_s109_record.md`):
 Run on RADV and llvmpipe (Vulkan). **Not verified yet:** D3D12 (where the
 entry becomes a real COPY to COPY barrier; a Windows pass at your call) and
 Metal (the Mac's pass).
+
+## A draw's and a dispatch's result read (cards S55 and S56, Carrottus' half)
+
+Carrottus GPU's eight draws and dispatches return `CR_RESULT` and refuse
+with nothing valid bound (`crgpu_command_list_draw()`'s and
+`_dispatch()`'s rules; the events that end a binding are the union of
+every API's). Rend reads each one, changed 2026-12-19 on the Fedora desktop
+(the owed builds chain's step 11,
+`../prompts/owed_builds_11_s55_s56_record.md`):
+- every direct call goes through `rbtrend_cmd_recorded()`
+  (`rbtrendcommands.cpp`): a refusal is reported naming the command
+  (`"DRAW: Carrottus GPU refused a draw or dispatch (...)"`) and marks the
+  list (`gpu_call_refused`), whose compile then fails;
+- the fullscreen helpers (`rbtrend_record_fullscreen_pass*`) and
+  `rbtrend_record_mip_pass()` return their draw's result; each caller
+  reports it, and `rbtrend_texture2d_generate_mips()` returns it as its
+  failure after the layouts it moved are kept.
+Rend already bound again where the rules need it (its compute pipeline
+after a pass, a copy or a present): no refusal in rabbittustests on RADV
+and llvmpipe, nor in the products' suites. Run on Vulkan; **not verified
+yet:** D3D12 (a Windows pass at your call) and Metal (the Mac's pass).
+
+## A sampler's border colour (card S90, Carrottus' half built)
+
+Carrottus GPU's `crgpu_sampler_desc` gained a required `border_color`
+(`CRGPU_BORDER_COLOR`: transparent black, opaque black, opaque white) where
+an address mode is CLAMP_TO_BORDER, built 2026-12-19 on the Fedora desktop
+(the owed builds chain's step 13, `../prompts/owed_builds_13_s90_record.md`).
+`RBTREND_SAMPLER_DESC` passes its address modes through
+(`rbtrend_sampler_create()`, `rbtrendimages.cpp`) with no colour of its own,
+so a Rend caller asking for the border is now refused with Carrottus'
+`CR_RESULT_GPU_INVALID_BORDER_COLOR` (as Rend's header says, "the code for
+Carrottus GPU's result"), where it read a transparent black no one chose. No
+caller in the workspace asks for it today (no CLAMP_TO_BORDER anywhere,
+2026-12-19). **Owed:** a draft (tier 1, Rabbittus'
+public API) giving `RBTREND_SAMPLER_DESC` its border colour (a field with the
+same rule, or a chained struct; the draft's question) and its tests, before
+the first Rend caller wants a border. Carrottus' immutable samplers (the
+same card) are for a renderer's own fixed samplers; whether Rend's pipelines
+take them is that draft's or another's.
