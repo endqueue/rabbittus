@@ -590,3 +590,13 @@ repo's `DECISIONS.md` sets it.
   (card A113; the workspace's `prompts/owed_drafts_15_a111_record.md`). Not built.
   Cards from its questions: A114 (generation's refusals), A115 (the atlas at
   overlapping contours), A116 (the one refusal that writes).
+- **A subset of a face, rebuilt** (A112, a, its recommendation taken 2026-12-22
+  with the user): the glyphs a caller names and those their composites reach,
+  as a new glyf or CFF sfnt, with ids kept, no hinting and a fixed list of
+  tables; a face whose `fsType` forbids it is refused.
+  Draft: `rbttext_face_subset_draft.h`, version 5, **approved by you
+  2026-12-22** as written, Q1, Q2, Q4, Q5 and Q6 as recommended, SHA-256 with
+  carriage returns removed (card X23)
+  `5d65878a35f8c89be3267c7451890c7e153388a6379b39e50e9bc9a508080b8b`
+  (card A117; the workspace's `prompts/owed_drafts_16_a112_record.md`). Not
+  built: after A111, a CID-keyed CFF1 source measured first (Q5).
