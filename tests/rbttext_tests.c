@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 static int failures = 0;
 static const char *current_test = "";
@@ -201,13 +202,25 @@ static uint32_t table_checksum(const uint8_t *data, uint32_t size)
     return sum;
 }
 
-// One glyph of a test font: a rectangle, or nothing.
+// One point of an outline glyph: TrueType's on- or off-curve point.
+typedef struct TestPoint
+{
+    int16_t x, y;
+    bool on;
+} TestPoint;
+
+// One glyph of a test font: a rectangle, nothing, or (with contour_count
+// above 0) an outline: each contour's last point in ends, the points in
+// order (card A106's edges font only, so the other fonts' bytes don't move).
 typedef struct TestGlyph
 {
     uint32_t codepoint; // 0: not in the character map
     uint16_t advance;
     bool empty;
     int16_t x0, y0, x1, y1;
+    uint16_t contour_count;
+    const uint16_t *ends;
+    const TestPoint *points;
 } TestGlyph;
 
 typedef struct TestFont
@@ -267,6 +280,41 @@ static const TestGlyph font_b_glyphs[] = {
     {0x5D1, 384, false, 64, 0, 320, 448},    // U+05D1 HEBREW LETTER BET
 };
 static const TestFont font_b_spec = {font_b_glyphs, 6, 0x00020000, false, 0, 0, 0, false, 0, 0, 0};
+
+// The edges font, 7 glyphs (card A106: rbttext.h, "Edges"), outlines only,
+// at codepoints neither font above has, so a chain of font A then this one
+// lays them out from its second face. Its glyphs, by the edges each counts:
+#define E_SQUARE 1        // 'x': font A's 'a' as an outline: 4 lines, 4
+#define E_QUAD 2          // 'y': one quadratic (on, off), counted 3
+#define E_TEAR 3          // 'w': a teardrop (on, off, on): 2 segments, counted 6
+#define E_QUAD_SQUARE 4   // 'q': the quadratic and the square: 7
+#define E_TEAR_SQUARE 5   // 'r': the teardrop and the square: 10
+#define E_EMPTY_SQUARE 6  // 'e': 5,000 one-point contours, then the square: 4
+#define E_EMPTY_CONTOURS 5000
+static const uint16_t e_square_ends[1] = {3};
+static const TestPoint e_square_points[4] = {{64, 0, true}, {64, 384, true}, {448, 384, true}, {448, 0, true}};
+static const uint16_t e_quad_ends[1] = {1};
+static const TestPoint e_quad_points[2] = {{64, 0, true}, {256, 384, false}};
+static const uint16_t e_tear_ends[1] = {2};
+static const TestPoint e_tear_points[3] = {{64, 0, true}, {256, 384, false}, {448, 0, true}};
+static const uint16_t e_quad_square_ends[2] = {1, 5};
+static const TestPoint e_quad_square_points[6] = {{64, 0, true},    {256, 384, false}, {64, 0, true},
+                                                  {64, 384, true}, {448, 384, true},  {448, 0, true}};
+static const uint16_t e_tear_square_ends[2] = {2, 6};
+static const TestPoint e_tear_square_points[7] = {{64, 0, true},    {256, 384, false}, {448, 0, true}, {64, 0, true},
+                                                  {64, 384, true}, {448, 384, true},  {448, 0, true}};
+static uint16_t e_empty_ends[E_EMPTY_CONTOURS + 1];       // made by build_fonts()
+static TestPoint e_empty_points[E_EMPTY_CONTOURS + 4];
+static const TestGlyph font_edges_glyphs[] = {
+    {0, 512, false, 0, 0, 0, 0, 1, e_square_ends, e_square_points},                          // .notdef
+    {0x78, 512, false, 0, 0, 0, 0, 1, e_square_ends, e_square_points},                       // x
+    {0x79, 512, false, 0, 0, 0, 0, 1, e_quad_ends, e_quad_points},                           // y
+    {0x77, 512, false, 0, 0, 0, 0, 1, e_tear_ends, e_tear_points},                           // w
+    {0x71, 512, false, 0, 0, 0, 0, 2, e_quad_square_ends, e_quad_square_points},             // q
+    {0x72, 512, false, 0, 0, 0, 0, 2, e_tear_square_ends, e_tear_square_points},             // r
+    {0x65, 512, false, 0, 0, 0, 0, E_EMPTY_CONTOURS + 1, e_empty_ends, e_empty_points},      // e
+};
+static const TestFont font_edges_spec = {font_edges_glyphs, 7, 0x00030000, false, 0, 0, 0, false, 0, 0, 0};
 
 typedef struct Table
 {
@@ -453,6 +501,71 @@ static void build_cmap(Bytes *b, const TestFont *f)
         put16(b, 0);
 }
 
+// An outline glyph's glyf entry: its bounds, contour ends, no
+// instructions, then flags run-length coded (a point's delta of 0 stored as
+// "the same", so 5,000 points at one place take a few bytes) and each
+// delta that isn't 0 in 16 bits. Returns the glyph's xMin, for hmtx.
+static int16_t put_outline(Bytes *glyf, const TestGlyph *g)
+{
+    const uint32_t n = (uint32_t)g->ends[g->contour_count - 1] + 1;
+    int16_t x0 = g->points[0].x, y0 = g->points[0].y, x1 = x0, y1 = y0;
+    for (uint32_t i = 1; i < n; i++)
+    {
+        const TestPoint *p = &g->points[i];
+        x0 = p->x < x0 ? p->x : x0;
+        y0 = p->y < y0 ? p->y : y0;
+        x1 = p->x > x1 ? p->x : x1;
+        y1 = p->y > y1 ? p->y : y1;
+    }
+    put16(glyf, g->contour_count);
+    put16(glyf, (uint16_t)x0);
+    put16(glyf, (uint16_t)y0);
+    put16(glyf, (uint16_t)x1);
+    put16(glyf, (uint16_t)y1);
+    for (uint16_t c = 0; c < g->contour_count; c++)
+        put16(glyf, g->ends[c]);
+    put16(glyf, 0);
+    uint8_t previous = 0;
+    uint32_t run = 0;
+    for (uint32_t i = 0; i <= n; i++)
+    {
+        uint8_t flag = 0;
+        if (i < n)
+        {
+            const int dx = g->points[i].x - (i ? g->points[i - 1].x : 0);
+            const int dy = g->points[i].y - (i ? g->points[i - 1].y : 0);
+            flag = (uint8_t)((g->points[i].on ? 0x01 : 0) | (dx == 0 ? 0x10 : 0) | (dy == 0 ? 0x20 : 0));
+        }
+        if (i > 0 && (i == n || flag != previous || run == 256))
+        {
+            if (run > 1)
+            {
+                put8(glyf, previous | 0x08u);
+                put8(glyf, run - 1);
+            }
+            else
+                put8(glyf, previous);
+            run = 0;
+        }
+        previous = flag;
+        run++;
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const int dx = g->points[i].x - (i ? g->points[i - 1].x : 0);
+        if (dx != 0)
+            put16(glyf, (uint16_t)dx);
+    }
+    for (uint32_t i = 0; i < n; i++)
+    {
+        const int dy = g->points[i].y - (i ? g->points[i - 1].y : 0);
+        if (dy != 0)
+            put16(glyf, (uint16_t)dy);
+    }
+    pad4(glyf);
+    return x0;
+}
+
 static void build_glyf_loca_hmtx(Bytes *glyf, Bytes *loca, Bytes *hmtx, const TestFont *f)
 {
     for (uint16_t i = 0; i < f->glyph_count; i++)
@@ -460,6 +573,11 @@ static void build_glyf_loca_hmtx(Bytes *glyf, Bytes *loca, Bytes *hmtx, const Te
         const TestGlyph *g = &f->glyphs[i];
         put32(loca, glyf->size);
         put16(hmtx, g->advance);
+        if (g->contour_count)
+        {
+            put16(hmtx, (uint16_t)put_outline(glyf, g));
+            continue;
+        }
         put16(hmtx, (uint16_t)(g->empty ? 0 : g->x0));
         if (g->empty)
             continue;
@@ -660,9 +778,24 @@ static void build_font(Bytes *out, const TestFont *f)
 static Bytes font_a;
 static Bytes font_b;
 static Bytes font_ab_collection;
+static Bytes font_edges;
 
 static void build_fonts(void)
 {
+    // The edges font's 'e': 5,000 one-point contours at the square's
+    // middle, then the square.
+    for (uint16_t i = 0; i < E_EMPTY_CONTOURS; i++)
+    {
+        e_empty_ends[i] = i;
+        e_empty_points[i].x = 256;
+        e_empty_points[i].y = 192;
+        e_empty_points[i].on = true;
+    }
+    e_empty_ends[E_EMPTY_CONTOURS] = E_EMPTY_CONTOURS + 3;
+    for (int p = 0; p < 4; p++)
+        e_empty_points[E_EMPTY_CONTOURS + p] = e_square_points[p];
+    font_edges.size = 0;
+    build_font(&font_edges, &font_edges_spec);
     font_a.size = 0;
     build_font(&font_a, &font_a_spec);
     font_b.size = 0;
@@ -1227,6 +1360,7 @@ static void test_generate_arguments(void)
     desc.glyph = 0;
     desc.pixels_per_em = 32.0f;
     desc.distance_range = 4.0f;
+    desc.max_edges = UINT32_MAX;
     RBTTEXT_GLYPH_IMAGE image;
     memset(&image, 0, sizeof(image));
     image.base.type = RBT_STRUCT_TYPE_TEXT_GLYPH_IMAGE;
@@ -1256,6 +1390,7 @@ static RBTTEXT_ATLAS_DESC atlas_desc(float pixels_per_em, float distance_range, 
     desc.page_width = page;
     desc.page_height = page;
     desc.max_pages = max_pages;
+    desc.max_edges = UINT32_MAX; // no cap: the tests' own fonts
     return desc;
 }
 
@@ -2463,6 +2598,7 @@ static void test_stroke_face(void)
     generate.glyph = 1;
     generate.pixels_per_em = 32.0f;
     generate.distance_range = 4.0f;
+    generate.max_edges = UINT32_MAX;
     RBTTEXT_GLYPH_IMAGE image;
     memset(&image, 0, sizeof(image));
     image.base.type = RBT_STRUCT_TYPE_TEXT_GLYPH_IMAGE;
@@ -2607,6 +2743,7 @@ static RBTTEXT_GLYPH_GENERATE_DESC generate_desc(rbttext_face face, uint32_t gly
     desc.glyph = glyph;
     desc.pixels_per_em = pixels_per_em;
     desc.distance_range = distance_range;
+    desc.max_edges = UINT32_MAX; // no cap: the tests' own fonts (rbttext.h, "Edges")
     return desc;
 }
 
@@ -3392,17 +3529,51 @@ static void test_lff_face(void)
     CHECK(rbttext_face_create_lff(&d, &refused, NULL) == RBT_RESULT_INVALID_ARGUMENT);
 }
 
-// An SHX file built here.
+// An SHX file built here, on the heap, growing as it is written.
 typedef struct ShxFile
 {
-    uint8_t bytes[1024];
+    uint8_t *bytes;
     uint32_t size;
+    uint32_t capacity;
+    bool failed; // an allocation failed: the file is short, and the test fails
 } ShxFile;
+
+#define SHX_EMPTY {NULL, 0, 0, false}
 
 static void shx_put(ShxFile *f, const void *data, uint32_t size)
 {
+    if (f->failed)
+        return;
+    if (size > f->capacity - f->size)
+    {
+        uint32_t capacity = f->capacity ? f->capacity : 1024;
+        while (capacity - f->size < size)
+            capacity *= 2;
+        uint8_t *bytes = (uint8_t *)realloc(f->bytes, capacity);
+        if (!bytes)
+        {
+            f->failed = true;
+            CHECK(!"the SHX file's bytes were allocated");
+            return;
+        }
+        f->bytes = bytes;
+        f->capacity = capacity;
+    }
     memcpy(f->bytes + f->size, data, size);
     f->size += size;
+}
+
+static void shx_free(ShxFile *f)
+{
+    free(f->bytes);
+    memset(f, 0, sizeof(*f));
+}
+
+// [to] made a copy of [from], its own bytes.
+static void shx_copy(ShxFile *to, const ShxFile *from)
+{
+    to->size = 0;
+    shx_put(to, from->bytes, from->size);
 }
 
 static void shx_u16(ShxFile *f, uint32_t v)
@@ -3432,7 +3603,41 @@ static void shx_shapes(ShxFile *f, uint32_t count, const uint32_t *numbers, cons
     }
 }
 
-static rbttext_face shx_face(const ShxFile *f, const uint32_t *high, uint32_t high_count, RBT_RESULT *out_result)
+// A unifont 1.0 file of [count] shapes after its information ("above" 10,
+// "below" 2): each shape's number, then its definition (a name ending in
+// NUL, then its commands).
+static void shx_unifont(ShxFile *f, uint32_t count, const uint32_t *numbers, const uint8_t *const *defs,
+                        const uint32_t *def_sizes)
+{
+    f->size = 0;
+    shx_put(f, "AutoCAD-86 unifont 1.0\r\n\x1a", 25);
+    const uint32_t all = count + 1; // the information is a shape too
+    const uint8_t all_bytes[4] = {(uint8_t)all, (uint8_t)(all >> 8), (uint8_t)(all >> 16), (uint8_t)(all >> 24)};
+    shx_put(f, all_bytes, 4);
+    static const uint8_t uinfo[] = {'u', 0, 10, 2, 0, 0, 0, 0};
+    shx_u16(f, sizeof(uinfo));
+    shx_put(f, uinfo, sizeof(uinfo));
+    for (uint32_t i = 0; i < count; i++)
+    {
+        shx_u16(f, numbers[i]);
+        shx_u16(f, def_sizes[i]);
+        shx_put(f, defs[i], def_sizes[i]);
+    }
+}
+
+// An SHX face desc's caps.
+typedef struct ShxCaps
+{
+    uint64_t max_data_size;
+    uint32_t max_glyphs;
+    uint32_t max_points;
+    uint32_t max_steps;
+} ShxCaps;
+
+// Every cap at its type's largest value, which caps nothing.
+static const ShxCaps shx_loose = {UINT64_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX};
+
+static RBTTEXT_SHX_FACE_DESC shx_desc(const ShxFile *f, const uint32_t *high, uint32_t high_count, const ShxCaps *caps)
 {
     RBTTEXT_SHX_FACE_DESC d;
     memset(&d, 0, sizeof(d));
@@ -3443,11 +3648,100 @@ static rbttext_face shx_face(const ShxFile *f, const uint32_t *high, uint32_t hi
     d.high_codepoint_count = high_count;
     d.arc_tolerance = 0.001f;
     d.line_gap = 0.2f;
+    d.max_data_size = caps->max_data_size;
+    d.max_glyphs = caps->max_glyphs;
+    d.max_points = caps->max_points;
+    d.max_steps = caps->max_steps;
+    return d;
+}
+
+// A face read from [f] under [caps] (NULL: loose), kept until the test
+// ends; [error] (may be NULL) says why when it isn't.
+static rbttext_face shx_face(const ShxFile *f, const uint32_t *high, uint32_t high_count, const ShxCaps *caps,
+                             RBTTEXT_ERROR *error, RBT_RESULT *out_result)
+{
+    RBTTEXT_SHX_FACE_DESC d = shx_desc(f, high, high_count, caps ? caps : &shx_loose);
     rbttext_face face = NULL;
-    *out_result = rbttext_face_create_shx(&d, &face, NULL);
+    *out_result = rbttext_face_create_shx(&d, &face, error);
     if (face)
         track_face(face);
     return face;
+}
+
+// As expect_face(), for an SHX desc; on success the face's glyph count and,
+// in [out_points] (may be NULL), its points, every glyph's summed. The
+// face is destroyed at once.
+static uint32_t expect_shx(const RBTTEXT_SHX_FACE_DESC *desc, RBT_RESULT expected, const char *needle,
+                           uint64_t *out_points, int line)
+{
+    rbttext_face face = (rbttext_face)SENTINEL;
+    RBTTEXT_ERROR error;
+    RBT_RESULT result = rbttext_face_create_shx(desc, &face, &error);
+    uint32_t glyphs = 0;
+    uint64_t points = 0;
+    if (result == RBT_RESULT_OK)
+    {
+        RBTTEXT_FACE_METRICS m;
+        memset(&m, 0, sizeof(m));
+        m.base.type = RBT_STRUCT_TYPE_TEXT_FACE_METRICS;
+        if (rbttext_face_get_metrics(face, &m) == RBT_RESULT_OK)
+            glyphs = m.glyph_count;
+        for (uint32_t g = 0; g < glyphs; g++)
+        {
+            const RbtVec2 *p = NULL;
+            const RBTTEXT_STROKE_POLYLINE *l = NULL;
+            uint32_t pc = 0, lc = 0;
+            if (rbttext_face_get_glyph_strokes(face, g, &p, &pc, &l, &lc) == RBT_RESULT_OK)
+                points += pc;
+        }
+        rbttext_face_destroy(face);
+    }
+    bool ok = result == expected;
+    if (expected != RBT_RESULT_OK)
+        ok = ok && face == NULL && (!needle || strstr(error.message, needle) != NULL);
+    if (!ok)
+    {
+        printf("FAIL %s (%s:%d): expected %d, got %d \"%s\"\n", current_test, __FILE__, line, (int)expected, (int)result,
+               result == RBT_RESULT_OK ? "" : error.message);
+        failures++;
+    }
+    if (out_points)
+        *out_points = points;
+    return glyphs;
+}
+
+#define EXPECT_SHX(desc, expected, needle, out_points) expect_shx((desc), (expected), (needle), (out_points), __LINE__)
+
+// test_shx_face()'s font: shape 0 ("above" 10, "below" 2), then an I, an O,
+// an S, a C and shape 128 (the corpus's shx.bin, past its selector).
+static const uint8_t shx_info[] = {10, 2, 0, 0};
+static const uint8_t shx_shape_i[] = {0xA4, 2, 0x50, 0};                                // up 10, pen up, east 5
+static const uint8_t shx_shape_o[] = {2, 8, 10, 5, 1, 10, 5, 0x00, 2, 8, 2, 0xFB, 0}; // a circle round (5, 5), to (12, 0)
+static const uint8_t shx_shape_s[] = {5, 7, 0x49, 6, 1, 4, 2, 0x20, 12, 0, 4, 127, 14, 0x40, 9, 1, 0, 0, 1, 0, 0, 0};
+static const uint8_t shx_shape_c[] = {2, 8, 10, 0, 1, 11, 0, 128, 0, 10, 0x02, 0}; // radius 10 from 0 to 67.5 degrees
+static const uint8_t shx_shape_e[] = {0x34, 0};                                    // shape 128: up 3
+
+static void shx_sample(ShxFile *f)
+{
+    const uint32_t numbers[] = {0, 0x49, 0x4F, 0x53, 0x43, 128};
+    const char *names[] = {"test", "I", "O", "S", "C", "E"};
+    const uint8_t *specs[] = {shx_info, shx_shape_i, shx_shape_o, shx_shape_s, shx_shape_c, shx_shape_e};
+    const uint32_t sizes[] = {sizeof(shx_info),    sizeof(shx_shape_i), sizeof(shx_shape_o),
+                              sizeof(shx_shape_s), sizeof(shx_shape_c), sizeof(shx_shape_e)};
+    shx_shapes(f, 6, numbers, names, specs, sizes);
+}
+
+// test_shx_face()'s unifont: U+0041, and U+0410 drawing it by its two-byte
+// number.
+static const uint8_t shx_uni_a[] = {'A', 0, 0x14, 0};               // U+0041: up 1
+static const uint8_t shx_uni_cyr[] = {0, 7, 0x00, 0x41, 0x10, 0};   // U+0410: the A, then east 1
+
+static void shx_sample_unifont(ShxFile *f)
+{
+    const uint32_t numbers[] = {0x41, 0x410};
+    const uint8_t *defs[] = {shx_uni_a, shx_uni_cyr};
+    const uint32_t sizes[] = {sizeof(shx_uni_a), sizeof(shx_uni_cyr)};
+    shx_unifont(f, 2, numbers, defs, sizes);
 }
 
 static bool near2(RbtVec2 p, float x, float y)
@@ -3461,24 +3755,17 @@ static bool near2(RbtVec2 p, float x, float y)
 // then refusals. "above" is 10, so a unit is a tenth of an em.
 static void test_shx_face(void)
 {
-    static const uint8_t info[] = {10, 2, 0, 0};
-    static const uint8_t shape_i[] = {0xA4, 2, 0x50, 0};                     // up 10, pen up, east 5
-    static const uint8_t shape_o[] = {2, 8, 10, 5, 1, 10, 5, 0x00, 2, 8, 2, 0xFB, 0}; // a circle round (5, 5), to (12, 0)
-    static const uint8_t shape_s[] = {5, 7, 0x49, 6, 1, 4, 2, 0x20, 12, 0, 4, 127, 14, 0x40, 9, 1, 0, 0, 1, 0, 0, 0};
-    static const uint8_t shape_c[] = {2, 8, 10, 0, 1, 11, 0, 128, 0, 10, 0x02, 0}; // radius 10 from 0 to 67.5 degrees
-    static const uint8_t shape_e[] = {0x34, 0};                              // shape 128: up 3
-    const uint32_t numbers[] = {0, 0x49, 0x4F, 0x53, 0x43, 128};
-    const char *names[] = {"test", "I", "O", "S", "C", "E"};
-    const uint8_t *specs[] = {info, shape_i, shape_o, shape_s, shape_c, shape_e};
-    const uint32_t sizes[] = {sizeof(info), sizeof(shape_i), sizeof(shape_o), sizeof(shape_s), sizeof(shape_c), sizeof(shape_e)};
-    ShxFile f;
-    shx_shapes(&f, 6, numbers, names, specs, sizes);
+    ShxFile f = SHX_EMPTY;
+    shx_sample(&f);
     const uint32_t high[] = {0xE9};
     RBT_RESULT result;
-    rbttext_face face = shx_face(&f, high, 1, &result);
+    rbttext_face face = shx_face(&f, high, 1, NULL, NULL, &result);
     CHECK(result == RBT_RESULT_OK);
     if (!face)
+    {
+        shx_free(&f);
         return;
+    }
     RBTTEXT_FACE_METRICS m;
     memset(&m, 0, sizeof(m));
     m.base.type = RBT_STRUCT_TYPE_TEXT_FACE_METRICS;
@@ -3524,35 +3811,23 @@ static void test_shx_face(void)
 
     // A unifont: a shape drawing another by its two-byte number.
     {
-        ShxFile u;
-        u.size = 0;
-        shx_put(&u, "AutoCAD-86 unifont 1.0\r\n\x1a", 25);
-        const uint8_t count[4] = {3, 0, 0, 0};
-        shx_put(&u, count, 4);
-        static const uint8_t uinfo[] = {'u', 0, 10, 2, 0, 0, 0, 0};
-        shx_u16(&u, sizeof(uinfo));
-        shx_put(&u, uinfo, sizeof(uinfo));
-        static const uint8_t a[] = {'A', 0, 0x14, 0};                 // U+0041: up 1
-        static const uint8_t cyr[] = {0, 7, 0x00, 0x41, 0x10, 0};      // U+0410: the A, then east 1
-        shx_u16(&u, 0x41);
-        shx_u16(&u, sizeof(a));
-        shx_put(&u, a, sizeof(a));
-        shx_u16(&u, 0x410);
-        shx_u16(&u, sizeof(cyr));
-        shx_put(&u, cyr, sizeof(cyr));
-        rbttext_face uface = shx_face(&u, NULL, 0, &result);
+        ShxFile u = SHX_EMPTY;
+        shx_sample_unifont(&u);
+        rbttext_face uface = shx_face(&u, NULL, 0, NULL, NULL, &result);
         CHECK(result == RBT_RESULT_OK);
         CHECK(uface && strokes_of(uface, 0x410, &p, &n, &lines, &ln) && n == 3 && near2(p[2], 0.1f, -0.1f));
+        shx_free(&u);
     }
 
     // Refusals.
-    ShxFile bad = f;
+    ShxFile bad = SHX_EMPTY;
+    shx_copy(&bad, &f);
     memcpy(bad.bytes, "AutoCAD-86 bigfont 1.0\r\n\x1a", 25);
-    rbttext_face refused = shx_face(&bad, NULL, 0, &result);
+    rbttext_face refused = shx_face(&bad, NULL, 0, NULL, NULL, &result);
     CHECK(result == RBT_RESULT_UNSUPPORTED && refused == NULL);
-    bad = f;
+    shx_copy(&bad, &f);
     bad.bytes[0] = 'X';
-    refused = shx_face(&bad, NULL, 0, &result);
+    refused = shx_face(&bad, NULL, 0, NULL, NULL, &result);
     CHECK(result == RBT_RESULT_TEXT_NOT_A_FONT);
     static const uint8_t unknown[] = {15, 0};
     static const uint8_t loop[] = {7, 0x52, 0};
@@ -3564,10 +3839,10 @@ static void test_shx_face(void)
     {
         const uint32_t nums[] = {0, 0x52};
         const char *nm[] = {"t", "R"};
-        const uint8_t *sp[] = {info, refusing[i]};
-        const uint32_t sz[] = {sizeof(info), refusing_sizes[i]};
+        const uint8_t *sp[] = {shx_info, refusing[i]};
+        const uint32_t sz[] = {sizeof(shx_info), refusing_sizes[i]};
         shx_shapes(&bad, 2, nums, nm, sp, sz);
-        refused = shx_face(&bad, NULL, 0, &result);
+        refused = shx_face(&bad, NULL, 0, NULL, NULL, &result);
         CHECK(result == RBT_RESULT_TEXT_NOT_A_FONT && refused == NULL);
     }
     RBTTEXT_SHX_FACE_DESC d;
@@ -3576,7 +3851,13 @@ static void test_shx_face(void)
     d.data = f.bytes;
     d.data_size = f.size;
     d.line_gap = 0.0f;
+    d.max_data_size = UINT64_MAX;
+    d.max_glyphs = UINT32_MAX;
+    d.max_points = UINT32_MAX;
+    d.max_steps = UINT32_MAX;
     CHECK(rbttext_face_create_shx(&d, &refused, NULL) == RBT_RESULT_INVALID_ARGUMENT); // no tolerance
+    shx_free(&bad);
+    shx_free(&f);
 }
 
 static uint8_t *read_data(const char *name, size_t *out_size)
@@ -3680,6 +3961,7 @@ static void test_variable_face(void)
             gd.glyph = glyph;
             gd.pixels_per_em = 32.0f;
             gd.distance_range = 4.0f;
+            gd.max_edges = UINT32_MAX;
             RBTTEXT_GLYPH_IMAGE image;
             memset(&image, 0, sizeof(image));
             image.base.type = RBT_STRUCT_TYPE_TEXT_GLYPH_IMAGE;
@@ -4235,6 +4517,900 @@ static void test_lff_caps(void)
     EXPECT_LFF(&d, RBT_RESULT_TEXT_NOT_A_FONT, "twice");
 }
 
+// ---- Caps on an SHX face (card A105) ---------------------------------------------------
+
+// A shapes 1.0 file of shape 0 (shx_info) and [count] shapes, each named
+// "s" (at most 8).
+static void shx_font(ShxFile *f, uint32_t count, const uint32_t *numbers, const uint8_t *const *specs,
+                     const uint32_t *sizes)
+{
+    uint32_t all_numbers[9] = {0};
+    const char *names[9] = {"t", "s", "s", "s", "s", "s", "s", "s", "s"};
+    const uint8_t *all_specs[9] = {shx_info};
+    uint32_t all_sizes[9] = {sizeof(shx_info)};
+    for (uint32_t i = 0; i < count && i < 8; i++)
+    {
+        all_numbers[i + 1] = numbers[i];
+        all_specs[i + 1] = specs[i];
+        all_sizes[i + 1] = sizes[i];
+    }
+    shx_shapes(f, count + 1, all_numbers, names, all_specs, all_sizes);
+}
+
+// A unifont of four shapes, each drawing the one below 2,048 times, the
+// lowest one vector east (pen down, or up first with [pen_up]): 2^33 points
+// or steps asked for in about 18 KB. U+0043's 2^22 points pass a cap of
+// 2^22 while subshape U+0041 runs.
+static void shx_bomb(ShxFile *f, bool pen_up)
+{
+    static const uint8_t low_down[] = {'a', 0, 0x10, 0};
+    static const uint8_t low_up[] = {'a', 0, 2, 0x10, 0};
+    static uint8_t calls[3][2 + 2048 * 3 + 1];
+    for (int s = 0; s < 3; s++)
+    {
+        uint8_t *def = calls[s];
+        def[0] = (uint8_t)('b' + s);
+        def[1] = 0;
+        for (int i = 0; i < 2048; i++)
+        {
+            def[2 + i * 3] = 7;
+            def[3 + i * 3] = 0;
+            def[4 + i * 3] = (uint8_t)(0x41 + s);
+        }
+        def[2 + 2048 * 3] = 0;
+    }
+    const uint32_t numbers[4] = {0x41, 0x42, 0x43, 0x44};
+    const uint8_t *defs[4] = {pen_up ? low_up : low_down, calls[0], calls[1], calls[2]};
+    const uint32_t sizes[4] = {pen_up ? (uint32_t)sizeof(low_up) : (uint32_t)sizeof(low_down), sizeof(calls[0]),
+                               sizeof(calls[1]), sizeof(calls[2])};
+    shx_unifont(f, 4, numbers, defs, sizes);
+}
+
+// Each cap at 0 is refused, naming the field, before the bytes are read;
+// two at 0, the first; a field before the caps, first; data_size past 4
+// GiB under a cap and under none.
+static void test_shx_caps_zero(void)
+{
+    static const uint8_t a[] = {0x14, 0};
+    const uint32_t numbers[] = {0x41};
+    const uint8_t *specs[] = {a};
+    const uint32_t sizes[] = {sizeof(a)};
+    ShxFile f = SHX_EMPTY;
+    shx_font(&f, 1, numbers, specs, sizes);
+    static const char *const names[4] = {"desc's max_data_size is 0", "desc's max_glyphs is 0",
+                                         "desc's max_points is 0", "desc's max_steps is 0"};
+    for (int i = 0; i < 4; i++)
+    {
+        RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, NULL, 0, &shx_loose);
+        if (i == 0)
+            d.max_data_size = 0;
+        if (i == 1)
+            d.max_glyphs = 0;
+        if (i == 2)
+            d.max_points = 0;
+        if (i == 3)
+            d.max_steps = 0;
+        EXPECT_SHX(&d, RBT_RESULT_INVALID_ARGUMENT, names[i], NULL);
+    }
+    RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, NULL, 0, &shx_loose);
+    d.max_glyphs = 0;
+    d.max_steps = 0;
+    EXPECT_SHX(&d, RBT_RESULT_INVALID_ARGUMENT, "desc's max_glyphs is 0", NULL);
+    d = shx_desc(&f, NULL, 0, &shx_loose);
+    d.max_points = 0;
+    d.arc_tolerance = 0.0f;
+    EXPECT_SHX(&d, RBT_RESULT_INVALID_ARGUMENT, "arc_tolerance", NULL);
+    // Past 4 GiB (only the size is wrong: nothing past the file's bytes is
+    // read on either path).
+    d = shx_desc(&f, NULL, 0, &shx_loose);
+    d.data_size = 0x100000000ull;
+    d.max_data_size = f.size;
+    EXPECT_SHX(&d, RBT_RESULT_LIMIT, "max_data_size", NULL);
+    d.max_data_size = UINT64_MAX;
+    EXPECT_SHX(&d, RBT_RESULT_TEXT_NOT_A_FONT, "4 GiB", NULL);
+    shx_free(&f);
+}
+
+// Two faces' strokes alike: the same glyphs, points and polylines.
+static bool same_strokes(rbttext_face a, rbttext_face b)
+{
+    RBTTEXT_FACE_METRICS ma, mb;
+    memset(&ma, 0, sizeof(ma));
+    ma.base.type = RBT_STRUCT_TYPE_TEXT_FACE_METRICS;
+    mb = ma;
+    if (rbttext_face_get_metrics(a, &ma) != RBT_RESULT_OK || rbttext_face_get_metrics(b, &mb) != RBT_RESULT_OK)
+        return false;
+    if (ma.glyph_count != mb.glyph_count)
+        return false;
+    for (uint32_t g = 0; g < ma.glyph_count; g++)
+    {
+        const RbtVec2 *pa = NULL, *pb = NULL;
+        const RBTTEXT_STROKE_POLYLINE *la = NULL, *lb = NULL;
+        uint32_t pca = 0, pcb = 0, lca = 0, lcb = 0;
+        RBT_RESULT ra = rbttext_face_get_glyph_strokes(a, g, &pa, &pca, &la, &lca);
+        RBT_RESULT rb = rbttext_face_get_glyph_strokes(b, g, &pb, &pcb, &lb, &lcb);
+        if (ra != rb || pca != pcb || lca != lcb)
+            return false;
+        if (pca && memcmp(pa, pb, pca * sizeof(RbtVec2)) != 0)
+            return false;
+        if (lca && memcmp(la, lb, lca * sizeof(RBTTEXT_STROKE_POLYLINE)) != 0)
+            return false;
+    }
+    return true;
+}
+
+// Every cap at its type's largest reads test_shx_face()'s fonts as caps at
+// the reader's old constants do (guard).
+static void test_shx_caps_none(void)
+{
+    const ShxCaps old = {UINT64_MAX, UINT32_MAX, 1u << 22, 1u << 18};
+    const uint32_t high[] = {0xE9};
+    ShxFile f = SHX_EMPTY;
+    for (int font = 0; font < 2; font++)
+    {
+        if (font == 0)
+            shx_sample(&f);
+        else
+            shx_sample_unifont(&f);
+        RBT_RESULT loose_result, old_result;
+        rbttext_face loose = shx_face(&f, high, font == 0 ? 1 : 0, &shx_loose, NULL, &loose_result);
+        rbttext_face capped = shx_face(&f, high, font == 0 ? 1 : 0, &old, NULL, &old_result);
+        CHECK(loose_result == RBT_RESULT_OK && old_result == RBT_RESULT_OK);
+        CHECK(loose && capped && same_strokes(loose, capped));
+        RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, high, font == 0 ? 1 : 0, &shx_loose);
+        CHECK(EXPECT_SHX(&d, RBT_RESULT_OK, NULL, NULL) == (font == 0 ? 6u : 3u));
+    }
+    shx_free(&f);
+}
+
+// max_data_size: one under the bytes' size is refused before anything is
+// read; exactly a font's size reads.
+static void test_shx_caps_bytes(void)
+{
+    uint8_t junk[64];
+    for (int i = 0; i < 64; i++)
+        junk[i] = (uint8_t)(i * 37 + 11);
+    ShxFile f = SHX_EMPTY;
+    shx_put(&f, junk, sizeof(junk));
+    RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, NULL, 0, &shx_loose);
+    d.max_data_size = sizeof(junk) - 1;
+    EXPECT_SHX(&d, RBT_RESULT_LIMIT, "desc's data_size 64 is over its max_data_size of 63", NULL);
+    shx_sample(&f);
+    d = shx_desc(&f, NULL, 0, &shx_loose);
+    d.max_data_size = f.size;
+    EXPECT_SHX(&d, RBT_RESULT_OK, NULL, NULL);
+    shx_free(&f);
+}
+
+// max_glyphs counts the shapes that draw a codepoint, in file order,
+// before any runs: a repeat before the shape past the cap is the repeat,
+// at it the cap.
+static void test_shx_caps_glyphs(void)
+{
+    static const uint8_t up[] = {0x14, 0};
+    ShxFile f = SHX_EMPTY;
+    {
+        // A control shape (10) and a high shape no high_codepoints names
+        // (128) aren't glyphs.
+        const uint32_t numbers[] = {10, 0x41, 0x42, 128, 0x43};
+        const uint8_t *specs[] = {up, up, up, up, up};
+        const uint32_t sizes[] = {sizeof(up), sizeof(up), sizeof(up), sizeof(up), sizeof(up)};
+        shx_font(&f, 5, numbers, specs, sizes);
+        RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, NULL, 0, &shx_loose);
+        d.max_glyphs = 3;
+        CHECK(EXPECT_SHX(&d, RBT_RESULT_OK, NULL, NULL) == 4);
+        d.max_glyphs = 2;
+        EXPECT_SHX(&d, RBT_RESULT_LIMIT, "shape 67: the file holds more than its max_glyphs of 2 glyphs", NULL);
+    }
+    {
+        // The third glyph both past the cap and a repeat: the cap.
+        const uint32_t numbers[] = {0x41, 0x42, 128};
+        const uint8_t *specs[] = {up, up, up};
+        const uint32_t sizes[] = {sizeof(up), sizeof(up), sizeof(up)};
+        shx_font(&f, 3, numbers, specs, sizes);
+        const uint32_t high[] = {0x41};
+        RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, high, 1, &shx_loose);
+        d.max_glyphs = 2;
+        EXPECT_SHX(&d, RBT_RESULT_LIMIT, "shape 128: the file holds more than its max_glyphs of 2 glyphs", NULL);
+        d.max_glyphs = 3;
+        EXPECT_SHX(&d, RBT_RESULT_TEXT_NOT_A_FONT, "shape 128 draws U+0041, which shape 65 drew", NULL);
+    }
+    {
+        // A repeat after a glyph past 262,144 steps (control shapes 1 and
+        // 2, pen up: 10 x 250 x 252 vectors): the repeat, nothing run.
+        static uint8_t vectors[1 + 250 + 1];
+        static uint8_t calls[1 + 250 * 2 + 1];
+        vectors[0] = 2;
+        calls[0] = 2;
+        for (int i = 0; i < 250; i++)
+        {
+            vectors[1 + i] = 0x10;
+            calls[1 + i * 2] = 7;
+            calls[2 + i * 2] = 1;
+        }
+        vectors[251] = 0;
+        calls[501] = 0;
+        static uint8_t costly[1 + 10 * 2 + 1];
+        costly[0] = 2;
+        for (int i = 0; i < 10; i++)
+        {
+            costly[1 + i * 2] = 7;
+            costly[2 + i * 2] = 2;
+        }
+        costly[21] = 0;
+        const uint32_t numbers[] = {1, 2, 0x41, 0x42, 128};
+        const uint8_t *specs[] = {vectors, calls, costly, up, up};
+        const uint32_t sizes[] = {sizeof(vectors), sizeof(calls), sizeof(costly), sizeof(up), sizeof(up)};
+        shx_font(&f, 5, numbers, specs, sizes);
+        const uint32_t high[] = {0x41};
+        RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, high, 1, &shx_loose);
+        EXPECT_SHX(&d, RBT_RESULT_TEXT_NOT_A_FONT, "shape 128 draws U+0041, which shape 65 drew", NULL);
+        d.max_steps = 1u << 18;
+        EXPECT_SHX(&d, RBT_RESULT_TEXT_NOT_A_FONT, "shape 128 draws U+0041, which shape 65 drew", NULL);
+        // Without the repeat, the glyph is past that cap.
+        d.high_codepoint_count = 0;
+        EXPECT_SHX(&d, RBT_RESULT_LIMIT, "shape 65 takes more than its max_steps of 262144 steps, in subshape 1", NULL);
+    }
+    shx_free(&f);
+}
+
+// max_points: at a font's count it reads, one under is refused, for each
+// place a point is stored. (A one-point polyline, which LFF can make,
+// can't be drawn in SHX: every move with the pen down stores its start
+// and its end.)
+static void test_shx_caps_points(void)
+{
+    static const uint8_t vector[] = {0x14, 0};
+    static const uint8_t displacements[] = {9, 1, 0, 0, 1, 0, 0, 0};
+    static const uint8_t arc[] = {12, 10, 0, 127, 0};
+    static const uint8_t twice[] = {7, 1, 2, 0x10, 1, 7, 1, 0}; // shape 1, pen up, east, pen down, shape 1
+    const uint8_t *cases[4] = {vector, displacements, arc, twice};
+    const uint32_t case_sizes[4] = {sizeof(vector), sizeof(displacements), sizeof(arc), sizeof(twice)};
+    const uint64_t at_least[4] = {2, 3, 4, 4};
+    ShxFile f = SHX_EMPTY;
+    for (int i = 0; i < 4; i++)
+    {
+        const uint32_t numbers[] = {1, 0x41};
+        const uint8_t *specs[] = {vector, cases[i]};
+        const uint32_t sizes[] = {sizeof(vector), case_sizes[i]};
+        shx_font(&f, 2, numbers, specs, sizes);
+        RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, NULL, 0, &shx_loose);
+        uint64_t points = 0;
+        EXPECT_SHX(&d, RBT_RESULT_OK, NULL, &points);
+        CHECK(points >= at_least[i]);
+        if (points < 2)
+            continue;
+        d.max_points = (uint32_t)points;
+        EXPECT_SHX(&d, RBT_RESULT_OK, NULL, NULL);
+        d.max_points = (uint32_t)points - 1;
+        char needle[128];
+        snprintf(needle, sizeof(needle), "shape 65: the font holds more than its max_points of %u points%s",
+                 (unsigned)points - 1, i == 3 ? ", in subshape 1" : "");
+        EXPECT_SHX(&d, RBT_RESULT_LIMIT, needle, NULL);
+    }
+    // The bomb: past 2^22 points in U+0043 while U+0041 runs, quickly.
+    shx_bomb(&f, false);
+    CHECK(f.size < 20000);
+    RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, NULL, 0, &shx_loose);
+    d.max_points = 1u << 22;
+    EXPECT_SHX(&d, RBT_RESULT_LIMIT, "shape 67: the font holds more than its max_points of 4194304 points, in subshape 65",
+               NULL);
+    shx_free(&f);
+}
+
+// max_steps: at a glyph's count it reads, one under is refused, for each
+// kind of step; a list's every entry a step; the budget a glyph's.
+static void test_shx_caps_steps(void)
+{
+    static const uint8_t sub[] = {0x10, 0};
+    static const uint8_t vector[] = {0x10, 0};                                // 2
+    static const uint8_t call[] = {7, 1, 0};                                  // 1 + 2 + 1
+    static const uint8_t calls[] = {7, 1, 7, 1, 0};                           // 1 + 2 + 1 + 2 + 1
+    static const uint8_t displacements[] = {9, 1, 0, 0, 1, 0, 0, 0};          // 1 + 2 + 1
+    static const uint8_t arcs[] = {13, 10, 0, 127, 0, 10, 0, 0, 0, 0};        // 1 + 2 + 1
+    static const uint8_t skip[] = {14, 9, 1, 0, 0, 1, 0, 0, 0};               // 1 + 1 + 2 + 1
+    const uint8_t *cases[6] = {vector, call, calls, displacements, arcs, skip};
+    const uint32_t case_sizes[6] = {sizeof(vector), sizeof(call), sizeof(calls), sizeof(displacements), sizeof(arcs),
+                                    sizeof(skip)};
+    const uint32_t steps[6] = {2, 4, 7, 4, 4, 5};
+    ShxFile f = SHX_EMPTY;
+    for (int i = 0; i < 6; i++)
+    {
+        const uint32_t numbers[] = {1, 0x41};
+        const uint8_t *specs[] = {sub, cases[i]};
+        const uint32_t sizes[] = {sizeof(sub), case_sizes[i]};
+        shx_font(&f, 2, numbers, specs, sizes);
+        RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, NULL, 0, &shx_loose);
+        d.max_steps = steps[i];
+        EXPECT_SHX(&d, RBT_RESULT_OK, NULL, NULL);
+        d.max_steps = steps[i] - 1;
+        char needle[96];
+        snprintf(needle, sizeof(needle), "shape 65 takes more than its max_steps of %u steps", steps[i] - 1);
+        EXPECT_SHX(&d, RBT_RESULT_LIMIT, needle, NULL);
+    }
+    // In a subshape, the message says so.
+    {
+        const uint32_t numbers[] = {1, 0x41};
+        const uint8_t *specs[] = {sub, call};
+        const uint32_t sizes[] = {sizeof(sub), sizeof(call)};
+        shx_font(&f, 2, numbers, specs, sizes);
+        RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, NULL, 0, &shx_loose);
+        d.max_steps = 1;
+        EXPECT_SHX(&d, RBT_RESULT_LIMIT, "shape 65 takes more than its max_steps of 1 steps, in subshape 1", NULL);
+    }
+    // 1,000 pen-up displacements: 1,003 steps, not 3.
+    static uint8_t list[1 + 1 + 1000 * 2 + 2 + 1];
+    list[0] = 2;
+    list[1] = 9;
+    for (int i = 0; i < 1000; i++)
+    {
+        list[2 + i * 2] = 1;
+        list[3 + i * 2] = 0;
+    }
+    list[2002] = 0;
+    list[2003] = 0;
+    list[2004] = 0;
+    {
+        const uint32_t numbers[] = {0x41};
+        const uint8_t *specs[] = {list};
+        const uint32_t sizes[] = {sizeof(list)};
+        shx_font(&f, 1, numbers, specs, sizes);
+        RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, NULL, 0, &shx_loose);
+        d.max_steps = 999;
+        EXPECT_SHX(&d, RBT_RESULT_LIMIT, "max_steps of 999", NULL);
+        d.max_steps = 1003;
+        EXPECT_SHX(&d, RBT_RESULT_OK, NULL, NULL);
+        d.max_steps = 1002;
+        EXPECT_SHX(&d, RBT_RESULT_LIMIT, "max_steps of 1002", NULL);
+    }
+    // The bomb with its pen up: no point to stop it, the steps do.
+    shx_bomb(&f, true);
+    {
+        RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, NULL, 0, &shx_loose);
+        d.max_points = 1u << 22;
+        d.max_steps = 1u << 18;
+        EXPECT_SHX(&d, RBT_RESULT_LIMIT, "shape 67 takes more than its max_steps of 262144 steps, in subshape", NULL);
+    }
+    // The budget is each glyph's: two of 600 steps at 600.
+    static uint8_t six_hundred[1 + 1 + 597 * 2 + 2 + 1];
+    six_hundred[0] = 2;
+    six_hundred[1] = 9;
+    for (int i = 0; i < 597; i++)
+    {
+        six_hundred[2 + i * 2] = 1;
+        six_hundred[3 + i * 2] = 0;
+    }
+    six_hundred[1196] = 0;
+    six_hundred[1197] = 0;
+    six_hundred[1198] = 0;
+    {
+        const uint32_t numbers[] = {0x41, 0x42};
+        const uint8_t *specs[] = {six_hundred, six_hundred};
+        const uint32_t sizes[] = {sizeof(six_hundred), sizeof(six_hundred)};
+        shx_font(&f, 2, numbers, specs, sizes);
+        RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, NULL, 0, &shx_loose);
+        d.max_steps = 600;
+        CHECK(EXPECT_SHX(&d, RBT_RESULT_OK, NULL, NULL) == 3);
+        d.max_steps = 599;
+        EXPECT_SHX(&d, RBT_RESULT_LIMIT, "shape 65 takes more than its max_steps of 599 steps", NULL);
+    }
+    shx_free(&f);
+}
+
+// A codepoint drawn twice found in one pass over the shapes, not by
+// walking every glyph read before: 65,408 high shapes, the last drawing
+// the first's codepoint, refused before any runs. Its time, printed, goes
+// in the build's record.
+static void test_shx_duplicate_linear(void)
+{
+    enum
+    {
+        HIGH = 65408
+    };
+    uint32_t *numbers = (uint32_t *)malloc((HIGH + 1) * sizeof(uint32_t));
+    const char **names = (const char **)malloc((HIGH + 1) * sizeof(const char *));
+    const uint8_t **specs = (const uint8_t **)malloc((HIGH + 1) * sizeof(const uint8_t *));
+    uint32_t *sizes = (uint32_t *)malloc((HIGH + 1) * sizeof(uint32_t));
+    uint32_t *high = (uint32_t *)malloc(HIGH * sizeof(uint32_t));
+    ShxFile f = SHX_EMPTY;
+    CHECK(numbers && names && specs && sizes && high);
+    if (numbers && names && specs && sizes && high)
+    {
+        static const uint8_t east[] = {0x10, 0};
+        numbers[0] = 0;
+        names[0] = "t";
+        specs[0] = shx_info;
+        sizes[0] = sizeof(shx_info);
+        for (uint32_t i = 0; i < HIGH; i++)
+        {
+            numbers[1 + i] = 128 + i;
+            names[1 + i] = "";
+            specs[1 + i] = east;
+            sizes[1 + i] = sizeof(east);
+            high[i] = 0x10000 + i;
+        }
+        high[HIGH - 1] = 0x10000;
+        shx_shapes(&f, HIGH + 1, numbers, names, specs, sizes);
+        CHECK(f.size > 400000 && f.size < 500000);
+        RBTTEXT_SHX_FACE_DESC d = shx_desc(&f, high, HIGH, &shx_loose);
+        const clock_t start = clock();
+        EXPECT_SHX(&d, RBT_RESULT_TEXT_NOT_A_FONT, "shape 65535 draws U+10000, which shape 128 drew", NULL);
+        printf("  test_shx_duplicate_linear: refused in %.3f s of CPU\n",
+               (double)(clock() - start) / (double)CLOCKS_PER_SEC);
+    }
+    shx_free(&f);
+    free(high);
+    free(sizes);
+    free(specs);
+    free(names);
+    free(numbers);
+}
+
+// ---- A cap on a glyph's edges (card A106) -------------------------------------
+
+// The face of the edges font, or NULL.
+static rbttext_face edges_face(void)
+{
+    return open_face(&font_edges, 0);
+}
+
+static RBTTEXT_GLYPH_GENERATE_DESC capped_desc(rbttext_face face, uint32_t glyph, uint32_t max_edges)
+{
+    RBTTEXT_GLYPH_GENERATE_DESC desc = generate_desc(face, glyph, 32.0f, 4.0f);
+    desc.max_edges = max_edges;
+    return desc;
+}
+
+// The size pass of [glyph] at [max_edges] (pixels NULL): its result, with
+// its message in [error].
+static RBT_RESULT size_pass(rbttext_face face, uint32_t glyph, uint32_t max_edges, RBTTEXT_ERROR *error)
+{
+    RBTTEXT_GLYPH_GENERATE_DESC desc = capped_desc(face, glyph, max_edges);
+    RBTTEXT_GLYPH_IMAGE image = empty_image();
+    error->message[0] = '\0';
+    return rbttext_generate_glyph(&desc, NULL, 0, &image, error);
+}
+
+// The message a refused glyph's generate and insert give.
+static bool names_cap(const RBTTEXT_ERROR *error, uint32_t glyph, uint32_t max_edges)
+{
+    char expected[128];
+    snprintf(expected, sizeof(expected), "glyph %u's outline is over desc's max_edges of %u edges", glyph, max_edges);
+    if (strstr(error->message, expected))
+        return true;
+    printf("  expected \"%s\", got \"%s\"\n", expected, error->message);
+    return false;
+}
+
+// OK at [needed], refused at one under, the message naming both.
+static void expect_edges(rbttext_face face, uint32_t glyph, uint32_t needed, int line)
+{
+    RBTTEXT_ERROR error;
+    RBT_RESULT at = size_pass(face, glyph, needed, &error);
+    if (at != RBT_RESULT_OK)
+    {
+        printf("FAIL %s (%s:%d): glyph %u at max_edges %u: expected OK, got %d \"%s\"\n", current_test, __FILE__,
+               line, glyph, needed, (int)at, error.message);
+        failures++;
+    }
+    RBT_RESULT under = size_pass(face, glyph, needed - 1, &error);
+    if (under != RBT_RESULT_LIMIT)
+    {
+        printf("FAIL %s (%s:%d): glyph %u at max_edges %u: expected LIMIT, got %d\n", current_test, __FILE__, line,
+               glyph, needed - 1, (int)under);
+        failures++;
+    }
+    else
+        CHECK(names_cap(&error, glyph, needed - 1));
+}
+
+// Field by field: a struct's padding (its base's, after `type`) needn't
+// survive a copy, so memcmp can't compare two of them.
+static bool same_image(const RBTTEXT_GLYPH_IMAGE *a, const RBTTEXT_GLYPH_IMAGE *b)
+{
+    return a->base.type == b->base.type && a->base.next == b->base.next && a->width == b->width &&
+           a->height == b->height && a->plane_left == b->plane_left && a->plane_top == b->plane_top &&
+           a->plane_right == b->plane_right && a->plane_bottom == b->plane_bottom;
+}
+
+static bool same_atlas_glyph(const RBTTEXT_ATLAS_GLYPH *a, const RBTTEXT_ATLAS_GLYPH *b)
+{
+    return a->base.type == b->base.type && a->base.next == b->base.next && a->page == b->page && a->x == b->x &&
+           a->y == b->y && a->width == b->width && a->height == b->height && a->plane_left == b->plane_left &&
+           a->plane_top == b->plane_top && a->plane_right == b->plane_right && a->plane_bottom == b->plane_bottom;
+}
+
+static bool same_info(const RBTTEXT_ATLAS_INFO *a, const RBTTEXT_ATLAS_INFO *b)
+{
+    return a->pixels_per_em == b->pixels_per_em && a->distance_range == b->distance_range &&
+           a->page_width == b->page_width && a->page_height == b->page_height && a->page_count == b->page_count &&
+           a->glyph_count == b->glyph_count && a->dirty_rect_count == b->dirty_rect_count;
+}
+
+static void test_edges_zero(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    if (!a)
+        return;
+    RBTTEXT_ERROR error;
+    RBTTEXT_GLYPH_GENERATE_DESC desc = generate_desc(a, A_LOWER_A, 32.0f, 4.0f);
+    desc.max_edges = 0;
+    RBTTEXT_GLYPH_IMAGE image = empty_image();
+    error.message[0] = '\0';
+    CHECK(rbttext_generate_glyph(&desc, NULL, 0, &image, &error) == RBT_RESULT_INVALID_ARGUMENT);
+    CHECK(strstr(error.message, "desc's max_edges is 0") != NULL);
+
+    rbttext_atlas atlas = open_atlas(32.0f, 4.0f, 64, 4);
+    if (!atlas)
+        return;
+    error.message[0] = '\0';
+    CHECK(rbttext_atlas_insert(atlas, &desc, NULL, 0, NULL, &error) == RBT_RESULT_INVALID_ARGUMENT);
+    CHECK(strstr(error.message, "desc's max_edges is 0") != NULL);
+
+    RBTTEXT_ATLAS_DESC settings = atlas_desc(32.0f, 4.0f, 64, 4);
+    settings.max_edges = 0;
+    rbttext_atlas made = (rbttext_atlas)SENTINEL;
+    error.message[0] = '\0';
+    CHECK(rbttext_atlas_create(&settings, &made, &error) == RBT_RESULT_INVALID_ARGUMENT);
+    CHECK(made == NULL);
+    if (made != NULL && made != (rbttext_atlas)SENTINEL)
+        track_atlas(made);
+    CHECK(strstr(error.message, "desc's max_edges is 0") != NULL);
+
+    // An atlas saved, loaded at a cap of 0: refused before its bytes are read.
+    RBTTEXT_ATLAS_DESC loose = atlas_desc(32.0f, 4.0f, 64, 4);
+    rbttext_atlas empty = NULL;
+    CHECK(rbttext_atlas_create(&loose, &empty, NULL) == RBT_RESULT_OK);
+    track_atlas(empty);
+    uint8_t saved[4096];
+    uint64_t size = 0;
+    CHECK(rbttext_atlas_save(empty, &a, 1, saved, sizeof(saved), &size, NULL) == RBT_RESULT_OK);
+    RBTTEXT_ATLAS_LOAD_DESC load;
+    memset(&load, 0, sizeof(load));
+    load.base.type = RBT_STRUCT_TYPE_TEXT_ATLAS_LOAD_DESC;
+    load.atlas = &settings;
+    load.data = saved;
+    load.data_size = size;
+    load.faces = &a;
+    load.face_count = 1;
+    made = (rbttext_atlas)SENTINEL;
+    error.message[0] = '\0';
+    CHECK(rbttext_atlas_load(&load, &made, &error) == RBT_RESULT_INVALID_ARGUMENT);
+    CHECK(made == NULL);
+    if (made != NULL && made != (rbttext_atlas)SENTINEL)
+        track_atlas(made);
+    CHECK(strstr(error.message, "desc's atlas's max_edges is 0") != NULL);
+}
+
+static void test_edges_exact(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    if (!a)
+        return;
+    // Font A's 'a' is a square: 4 lines.
+    RBTTEXT_GLYPH_GENERATE_DESC loose = generate_desc(a, A_LOWER_A, 32.0f, 4.0f);
+    RBTTEXT_GLYPH_IMAGE loose_image;
+    uint64_t loose_size = 0;
+    uint8_t *loose_pixels = generate(&loose, &loose_image, &loose_size);
+    RBTTEXT_GLYPH_GENERATE_DESC at = loose;
+    at.max_edges = 4;
+    RBTTEXT_GLYPH_IMAGE image;
+    uint64_t size = 0;
+    uint8_t *pixels = generate(&at, &image, &size);
+    if (!loose_pixels || !pixels)
+        return;
+    CHECK(size == loose_size);
+    CHECK(same_image(&image, &loose_image));
+    if (size == loose_size)
+        CHECK(memcmp(pixels, loose_pixels, (size_t)size) == 0);
+
+    // One under: refused, the pixels and the image as they were.
+    RBTTEXT_GLYPH_GENERATE_DESC under = loose;
+    under.max_edges = 3;
+    uint8_t *mark = (uint8_t *)track_memory((size_t)size);
+    if (!mark)
+        return;
+    memset(mark, 0xA5, (size_t)size);
+    RBTTEXT_GLYPH_IMAGE marked = empty_image();
+    marked.width = 12345;
+    marked.height = 54321;
+    marked.plane_left = 1.5f;
+    marked.plane_top = 2.5f;
+    marked.plane_right = 3.5f;
+    marked.plane_bottom = 4.5f;
+    RBTTEXT_GLYPH_IMAGE out = marked;
+    RBTTEXT_ERROR error;
+    error.message[0] = '\0';
+    CHECK(rbttext_generate_glyph(&under, mark, size, &out, &error) == RBT_RESULT_LIMIT);
+    CHECK(names_cap(&error, A_LOWER_A, 3));
+    CHECK(same_image(&out, &marked));
+    bool untouched = true;
+    for (uint64_t i = 0; i < size; i++)
+        untouched = untouched && mark[i] == 0xA5;
+    CHECK(untouched);
+    out = marked;
+    CHECK(rbttext_generate_glyph(&under, NULL, 0, &out, &error) == RBT_RESULT_LIMIT);
+    CHECK(same_image(&out, &marked));
+
+    // Past the 16,384-pixel side: as today within the cap, the cap first
+    // past it.
+    RBTTEXT_GLYPH_GENERATE_DESC huge = at;
+    huge.pixels_per_em = 50000.0f; // 'a' is 0.375 em: 18,750 pixels
+    out = empty_image();
+    CHECK(rbttext_generate_glyph(&huge, NULL, 0, &out, &error) == RBT_RESULT_INVALID_ARGUMENT);
+    huge.max_edges = 3;
+    error.message[0] = '\0';
+    CHECK(rbttext_generate_glyph(&huge, NULL, 0, &out, &error) == RBT_RESULT_LIMIT);
+    CHECK(names_cap(&error, A_LOWER_A, 3));
+}
+
+static void test_edges_short_contours(void)
+{
+    rbttext_face e = edges_face();
+    if (!e)
+        return;
+    expect_edges(e, E_SQUARE, 4, __LINE__);
+    expect_edges(e, E_QUAD, 3, __LINE__);
+    expect_edges(e, E_TEAR, 6, __LINE__);
+    expect_edges(e, E_QUAD_SQUARE, 7, __LINE__);
+    expect_edges(e, E_TEAR_SQUARE, 10, __LINE__);
+}
+
+static void test_edges_empty_contours(void)
+{
+    rbttext_face e = edges_face();
+    if (!e)
+        return;
+    expect_edges(e, E_EMPTY_SQUARE, 4, __LINE__);
+    // Its image is the square's alone, byte for byte.
+    RBTTEXT_GLYPH_GENERATE_DESC square = capped_desc(e, E_SQUARE, UINT32_MAX);
+    RBTTEXT_GLYPH_GENERATE_DESC empties = capped_desc(e, E_EMPTY_SQUARE, 4);
+    RBTTEXT_GLYPH_IMAGE square_image, empties_image;
+    uint64_t square_size = 0, empties_size = 0;
+    clock_t start = clock();
+    uint8_t *square_pixels = generate(&square, &square_image, &square_size);
+    clock_t middle = clock();
+    uint8_t *empties_pixels = generate(&empties, &empties_image, &empties_size);
+    clock_t end = clock();
+    if (!square_pixels || !empties_pixels)
+        return;
+    CHECK(same_image(&square_image, &empties_image));
+    CHECK(square_size == empties_size);
+    if (square_size == empties_size)
+        CHECK(memcmp(square_pixels, empties_pixels, (size_t)square_size) == 0);
+    printf("  the square generated twice in %.4f s of CPU; with 5,000 empty contours, %.4f s\n",
+           (double)(middle - start) / CLOCKS_PER_SEC, (double)(end - middle) / CLOCKS_PER_SEC);
+}
+
+static void test_edges_insert(void)
+{
+    rbttext_face e = edges_face();
+    if (!e)
+        return;
+    RBTTEXT_ATLAS_DESC settings = atlas_desc(32.0f, 4.0f, 64, 4);
+    settings.max_edges = 100; // the descs' caps below differ from it, and are taken
+    rbttext_atlas atlas = NULL;
+    RBTTEXT_ERROR error;
+    CHECK(rbttext_atlas_create(&settings, &atlas, &error) == RBT_RESULT_OK);
+    if (!atlas)
+        return;
+    track_atlas(atlas);
+
+    RBTTEXT_GLYPH_GENERATE_DESC at = capped_desc(e, E_SQUARE, 4);
+    RBTTEXT_GLYPH_IMAGE image;
+    uint64_t size = 0;
+    uint8_t *pixels = generate(&at, &image, &size);
+    if (!pixels)
+        return;
+    RBTTEXT_ATLAS_GLYPH placed = empty_atlas_glyph();
+    CHECK(rbttext_atlas_insert(atlas, &at, pixels, size, &placed, &error) == RBT_RESULT_OK);
+    RBTTEXT_ATLAS_INFO before, after;
+    if (!read_atlas_info(atlas, &before))
+        return;
+
+    // Held, but past this desc's cap: refused, nothing changed.
+    RBTTEXT_GLYPH_GENERATE_DESC under = capped_desc(e, E_SQUARE, 3);
+    RBTTEXT_ATLAS_GLYPH marked = empty_atlas_glyph();
+    marked.page = 77;
+    marked.x = 78;
+    marked.y = 79;
+    marked.width = 80;
+    marked.height = 81;
+    RBTTEXT_ATLAS_GLYPH out = marked;
+    error.message[0] = '\0';
+    CHECK(rbttext_atlas_insert(atlas, &under, pixels, size, &out, &error) == RBT_RESULT_LIMIT);
+    CHECK(names_cap(&error, E_SQUARE, 3));
+    CHECK(same_atlas_glyph(&out, &marked));
+    if (!read_atlas_info(atlas, &after))
+        return;
+    CHECK(same_info(&before, &after));
+
+    // Another glyph past its desc's cap: refused, nothing added.
+    RBTTEXT_GLYPH_GENERATE_DESC loose = capped_desc(e, E_TEAR_SQUARE, UINT32_MAX);
+    uint8_t *tear = generate(&loose, &image, &size);
+    if (!tear)
+        return;
+    RBTTEXT_GLYPH_GENERATE_DESC nine = capped_desc(e, E_TEAR_SQUARE, 9);
+    error.message[0] = '\0';
+    CHECK(rbttext_atlas_insert(atlas, &nine, tear, size, NULL, &error) == RBT_RESULT_LIMIT);
+    CHECK(names_cap(&error, E_TEAR_SQUARE, 9));
+    if (!read_atlas_info(atlas, &after))
+        return;
+    CHECK(same_info(&before, &after));
+    RBTTEXT_ATLAS_GLYPH found = empty_atlas_glyph();
+    CHECK(rbttext_atlas_find_glyph(atlas, e, E_TEAR_SQUARE, &found) == RBT_RESULT_NOT_FOUND);
+    // At its cap it goes in, over the atlas's 100 or under it alike.
+    RBTTEXT_GLYPH_GENERATE_DESC ten = capped_desc(e, E_TEAR_SQUARE, 10);
+    CHECK(rbttext_atlas_insert(atlas, &ten, tear, size, NULL, &error) == RBT_RESULT_OK);
+    CHECK(rbttext_atlas_find_glyph(atlas, e, E_TEAR_SQUARE, &found) == RBT_RESULT_OK);
+}
+
+// A chain of font A then the edges font, its layout of [text], or NULL.
+static rbttext_layout edges_layout(const char *text, rbttext_face *out_a, rbttext_face *out_e)
+{
+    rbttext_face faces[2] = {open_face(&font_a, 0), edges_face()};
+    if (!faces[0] || !faces[1])
+        return NULL;
+    rbttext_chain chain = open_chain(faces, 2);
+    if (!chain)
+        return NULL;
+    RBTTEXT_LAYOUT_DESC desc = layout_desc(chain, text);
+    *out_a = faces[0];
+    *out_e = faces[1];
+    return lay_out(&desc);
+}
+
+static rbttext_atlas capped_atlas(uint32_t max_edges)
+{
+    RBTTEXT_ATLAS_DESC settings = atlas_desc(32.0f, 4.0f, 64, 4);
+    settings.max_edges = max_edges;
+    rbttext_atlas atlas = NULL;
+    CHECK(rbttext_atlas_create(&settings, &atlas, NULL) == RBT_RESULT_OK);
+    track_atlas(atlas);
+    return atlas;
+}
+
+static void test_edges_add_layout(void)
+{
+    rbttext_face a = NULL, e = NULL;
+    rbttext_layout layout = edges_layout("xry", &a, &e);
+    rbttext_atlas atlas = capped_atlas(4);
+    if (!layout || !atlas)
+        return;
+    // 'x' 4 edges, 'r' 10, 'y' 3: stopped at 'r', of the chain's face 1.
+    RBTTEXT_ERROR error;
+    for (int call = 0; call < 2; call++)
+    {
+        error.message[0] = '\0';
+        CHECK(rbttext_atlas_add_layout(atlas, layout, &error) == RBT_RESULT_LIMIT);
+        CHECK(strstr(error.message, "glyph 5 of the layout's face 1 is over the atlas's max_edges of 4 edges") != NULL);
+        RBTTEXT_ATLAS_GLYPH found = empty_atlas_glyph();
+        CHECK(rbttext_atlas_find_glyph(atlas, e, E_SQUARE, &found) == RBT_RESULT_OK);
+        CHECK(rbttext_atlas_find_glyph(atlas, e, E_TEAR_SQUARE, &found) == RBT_RESULT_NOT_FOUND);
+        CHECK(rbttext_atlas_find_glyph(atlas, e, E_QUAD, &found) == RBT_RESULT_NOT_FOUND);
+    }
+
+    // With 'r' inserted first at no cap, it is held, so never drawn again.
+    rbttext_atlas held = capped_atlas(4);
+    if (!held)
+        return;
+    RBTTEXT_GLYPH_GENERATE_DESC loose = capped_desc(e, E_TEAR_SQUARE, UINT32_MAX);
+    RBTTEXT_GLYPH_IMAGE image;
+    uint64_t size = 0;
+    uint8_t *tear = generate(&loose, &image, &size);
+    if (!tear)
+        return;
+    CHECK(rbttext_atlas_insert(held, &loose, tear, size, NULL, &error) == RBT_RESULT_OK);
+    CHECK(rbttext_atlas_add_layout(held, layout, &error) == RBT_RESULT_OK);
+    RBTTEXT_ATLAS_GLYPH found = empty_atlas_glyph();
+    CHECK(rbttext_atlas_find_glyph(held, e, E_SQUARE, &found) == RBT_RESULT_OK);
+    CHECK(rbttext_atlas_find_glyph(held, e, E_TEAR_SQUARE, &found) == RBT_RESULT_OK);
+    CHECK(rbttext_atlas_find_glyph(held, e, E_QUAD, &found) == RBT_RESULT_OK);
+}
+
+// Saves [atlas] with [faces] into tracked memory; its size, or 0.
+static uint64_t save_atlas(rbttext_atlas atlas, rbttext_face *faces, uint32_t face_count, uint8_t **out)
+{
+    uint64_t size = 0;
+    *out = NULL;
+    if (rbttext_atlas_save(atlas, faces, face_count, NULL, 0, &size, NULL) != RBT_RESULT_OK)
+        return 0;
+    *out = (uint8_t *)track_memory((size_t)size);
+    if (!*out)
+        return 0;
+    uint64_t written = 0;
+    CHECK(rbttext_atlas_save(atlas, faces, face_count, *out, size, &written, NULL) == RBT_RESULT_OK);
+    return written;
+}
+
+static void test_edges_save_load(void)
+{
+    rbttext_face a = NULL, e = NULL;
+    rbttext_layout layout = edges_layout("x", &a, &e);
+    rbttext_atlas four = capped_atlas(4);
+    rbttext_atlas five = capped_atlas(5);
+    if (!layout || !four || !five)
+        return;
+    RBTTEXT_ERROR error;
+    CHECK(rbttext_atlas_add_layout(four, layout, &error) == RBT_RESULT_OK);
+    CHECK(rbttext_atlas_add_layout(five, layout, &error) == RBT_RESULT_OK);
+    rbttext_face faces[2] = {a, e};
+    uint8_t *saved_four = NULL, *saved_five = NULL;
+    const uint64_t size_four = save_atlas(four, faces, 2, &saved_four);
+    const uint64_t size_five = save_atlas(five, faces, 2, &saved_five);
+    CHECK(size_four != 0);
+    CHECK(size_four == size_five);
+    if (!saved_four || !saved_five || size_four != size_five)
+        return;
+    CHECK(memcmp(saved_four, saved_five, (size_t)size_four) == 0); // the cap isn't saved
+
+    // Loaded at a cap of 1: every glyph there, and the cap the desc's.
+    RBTTEXT_ATLAS_DESC settings = atlas_desc(32.0f, 4.0f, 64, 4);
+    settings.max_edges = 1;
+    RBTTEXT_ATLAS_LOAD_DESC load;
+    memset(&load, 0, sizeof(load));
+    load.base.type = RBT_STRUCT_TYPE_TEXT_ATLAS_LOAD_DESC;
+    load.atlas = &settings;
+    load.data = saved_four;
+    load.data_size = size_four;
+    load.faces = faces;
+    load.face_count = 2;
+    rbttext_atlas loaded = NULL;
+    CHECK(rbttext_atlas_load(&load, &loaded, &error) == RBT_RESULT_OK);
+    if (!loaded)
+        return;
+    track_atlas(loaded);
+    RBTTEXT_ATLAS_GLYPH found = empty_atlas_glyph();
+    CHECK(rbttext_atlas_find_glyph(loaded, e, E_SQUARE, &found) == RBT_RESULT_OK);
+    // A later layout over the same faces: 'y' (3 edges) past the cap.
+    rbttext_chain chain = open_chain(faces, 2);
+    if (!chain)
+        return;
+    RBTTEXT_LAYOUT_DESC desc = layout_desc(chain, "xy");
+    rbttext_layout xy = lay_out(&desc);
+    if (!xy)
+        return;
+    error.message[0] = '\0';
+    CHECK(rbttext_atlas_add_layout(loaded, xy, &error) == RBT_RESULT_LIMIT);
+    CHECK(strstr(error.message, "glyph 2 of the layout's face 1 is over the atlas's max_edges of 1 edges") != NULL);
+}
+
+// HarfBuzz's live budget: a VARC glyph drawing a 1,000-edge leaf 4,000
+// times (tests/data/rbttext/make_varc_edges.py) is refused at a cap of
+// 1,000 without drawing the rest: its time is the leaf's, not 4,000 leaves'.
+static void test_edges_varc(void)
+{
+    static Bytes varc;
+    size_t size = 0;
+    uint8_t *font = read_data("rbttext_varc_edges.ttf", &size);
+    CHECK(font != NULL);
+    if (!font)
+        return;
+    CHECK(size <= sizeof(varc.data));
+    memset(&varc, 0, sizeof(varc));
+    if (size <= sizeof(varc.data))
+    {
+        memcpy(varc.data, font, size);
+        varc.size = (uint32_t)size;
+    }
+    free(font);
+    if (!varc.size)
+        return;
+    rbttext_face face = open_face(&varc, 0);
+    if (!face)
+        return;
+    uint32_t composite = 0, leaf = 0;
+    CHECK(rbttext_face_find_glyph(face, 0x61, &composite) == RBT_RESULT_OK);
+    CHECK(rbttext_face_find_glyph(face, 0x62, &leaf) == RBT_RESULT_OK);
+    expect_edges(face, leaf, 1000, __LINE__);
+    RBTTEXT_ERROR error;
+    clock_t start = clock();
+    CHECK(size_pass(face, composite, 1000, &error) == RBT_RESULT_LIMIT);
+    clock_t end = clock();
+    CHECK(names_cap(&error, composite, 1000));
+    printf("  the VARC glyph refused at 1,000 edges in %.4f s of CPU\n", (double)(end - start) / CLOCKS_PER_SEC);
+}
+
 static void run(const char *name, void (*test)(void))
 {
     current_test = name;
@@ -4261,6 +5437,7 @@ int main(int argc, char **argv)
         bool ok = write_file(argv[2], "rbttext_test_a.ttf", &font_a);
         ok = write_file(argv[2], "rbttext_test_b.ttf", &font_b) && ok;
         ok = write_file(argv[2], "rbttext_test_ab.ttc", &font_ab_collection) && ok;
+        ok = write_file(argv[2], "rbttext_test_edges.ttf", &font_edges) && ok;
         printf(ok ? "rbttext_tests: fonts written to %s\n" : "rbttext_tests: couldn't write fonts to %s\n", argv[2]);
         return ok ? 0 : 1;
     }
@@ -4322,6 +5499,13 @@ int main(int argc, char **argv)
     RUN(test_caps_counts);
     RUN(test_caps_directory);
     RUN(test_lff_caps);
+    RUN(test_shx_caps_zero);
+    RUN(test_shx_caps_none);
+    RUN(test_shx_caps_bytes);
+    RUN(test_shx_caps_glyphs);
+    RUN(test_shx_caps_points);
+    RUN(test_shx_caps_steps);
+    RUN(test_shx_duplicate_linear);
 
     // The atlas.
     RUN(test_distance_field);
@@ -4330,6 +5514,16 @@ int main(int argc, char **argv)
     RUN(test_atlas_limits);
     RUN(test_atlas_add_layout);
     RUN(test_atlas_save_load);
+
+    // A cap on a glyph's edges (card A106).
+    RUN(test_edges_zero);
+    RUN(test_edges_exact);
+    RUN(test_edges_short_contours);
+    RUN(test_edges_empty_contours);
+    RUN(test_edges_insert);
+    RUN(test_edges_add_layout);
+    RUN(test_edges_save_load);
+    RUN(test_edges_varc);
 
     printf("rbttext_tests: %d tests, %d passed, %d pending (not implemented yet), %d failed\n", tests_run,
            tests_passed, tests_pending, tests_failed);

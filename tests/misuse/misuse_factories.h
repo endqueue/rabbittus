@@ -482,6 +482,7 @@ static rbttext_atlas dead_rbttext_atlas(void)
     desc.page_width = 64;
     desc.page_height = 64;
     desc.max_pages = 1;
+    desc.max_edges = UINT32_MAX;
     rbttext_atlas atlas = NULL;
     RBT_RESULT result = rbttext_atlas_create(&desc, &atlas, NULL);
     if (result != RBT_RESULT_OK)

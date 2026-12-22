@@ -537,15 +537,37 @@ repo's `DECISIONS.md` sets it.
 - **Caps on an SHX face** (A105, a, decided 2026-12-21 with the user):
   `max_data_size`, `max_glyphs`, `max_points` and a per-glyph `max_steps`
   on `RBTTEXT_SHX_FACE_DESC`, required, past one `RBT_RESULT_LIMIT`; the
-  reader's `SHX_MAX_POINTS` and `SHX_MAX_STEPS` bound it until built.
-  Draft: `rbttext_shx_caps_draft.h`, version 4, **approved by you
+  reader's constants `SHX_MAX_POINTS` and `SHX_MAX_STEPS` removed.
+  **Built on the Fedora desktop 2026-12-22** (the workspace's
+  `prompts/owed_builds_19_a105_record.md`): the caps and their checks, a
+  step counted per command and per list entry, the glyph pass and its
+  sorted repeat check, `fill_stroke()`'s exact reserve, seven tests,
+  `rbttext_allocfail_tests`' SHX path, the fuzz target's caps and selectors
+  13 to 15; Debug and Release, ASan, a 15-minute fuzz run clean. Not
+  verified yet: the Mac (macOS and iOS, `rabbittus-macos-metal`, its
+  allocation interposer for the SHX path) and Windows (MSVC), at their
+  port passes.
+  Draft: `drafts/built/rbttext_shx_caps_draft.h`, version 4, **approved by you
   2026-12-22** as written, SHA-256 with carriage returns removed (card X23)
   `e593b0cf76aa2887c47041b77f636f607b07063df8133ddba3df1dd0137e1694`
   (card A107; the workspace's `prompts/owed_drafts_13_a105_record.md`).
 - **A cap on a glyph's edges** (A106, a, decided 2026-12-21 with the user):
   a required `max_edges` in the generate and atlas descs, past it
   `RBT_RESULT_LIMIT` while the outline is drawn, before msdfgen runs.
-  Draft: `rbttext_glyph_edges_draft.h`, version 5, **approved by you
+  **Built on the Fedora desktop 2026-12-22** (the workspace's
+  `prompts/owed_builds_20_a106_record.md`): the fields and their checks,
+  the builder's count, the lazy contour (5,000 empty contours 0.045 s to
+  under 1 ms, Release), HarfBuzz's live budget from `HB_BUDGET_GLYPH` set
+  in `CMakeLists.txt` (a 4,000,000-edge VARC glyph refused at 1,000 edges
+  in 60 us, its pixels at no cap as before), eight tests and the edges
+  and VARC fonts, the bits test's least caps (recorded here first),
+  `rbttext_allocfail_tests`' capped glyph, the fuzz target's cap and
+  selector 16; Debug and Release, ASan, a 15-minute fuzz run clean. Not
+  verified yet: the Mac (macOS and iOS, `rabbittus-macos-metal`; the bits
+  test's least caps compared there first) and Windows (MSVC), at their
+  port passes. Q3 and Q4 are cards A109 and A110 (the workspace's
+  `DECISIONS.md`, pile 2), not built.
+  Draft: `drafts/built/rbttext_glyph_edges_draft.h`, version 5, **approved by you
   2026-12-22** as written, SHA-256 with carriage returns removed (card X23)
   `7b794c224b3c542092fcbec6f7d5b97bb4847ca92611491d2c68cd7363839391`
   (card A108; the workspace's `prompts/owed_drafts_14_a106_record.md`).

@@ -518,6 +518,25 @@ add_library(rbttext_harfbuzz STATIC ${harfbuzz_SOURCE_DIR}/src/harfbuzz.cc)
 target_include_directories(rbttext_harfbuzz PUBLIC ${harfbuzz_SOURCE_DIR}/src)
 set_target_properties(rbttext_harfbuzz PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17)
 target_link_libraries(rabbittus PRIVATE rbttext_harfbuzz)
+# HarfBuzz's work budget for one glyph's drawing (hb-limits.hh's
+# HB_BUDGET_GLYPH), set explicitly from this one value and given to
+# src/text/rbttext_atlas.cpp, whose draw callbacks hand HarfBuzz a live
+# budget started there and spent to 0 when a glyph passes its cap on edges
+# (card A106): a glyph within its cap is drawn as HarfBuzz's own budget
+# draws it. Configure fails if the pinned header's default moves from it.
+set(RBTTEXT_HB_BUDGET_GLYPH 16777216) # 1 << 24
+file(READ ${harfbuzz_SOURCE_DIR}/src/hb-limits.hh rbttext_hb_limits)
+if (NOT rbttext_hb_limits MATCHES "#define HB_BUDGET_GLYPH \\(\\(int64_t\\) 1 << ([0-9]+)\\)")
+    message(FATAL_ERROR "HarfBuzz's hb-limits.hh no longer defines HB_BUDGET_GLYPH as ((int64_t) 1 << n)")
+endif ()
+math(EXPR rbttext_hb_budget_default "1 << ${CMAKE_MATCH_1}")
+if (NOT rbttext_hb_budget_default EQUAL RBTTEXT_HB_BUDGET_GLYPH)
+    message(FATAL_ERROR "HarfBuzz's HB_BUDGET_GLYPH default is ${rbttext_hb_budget_default}, "
+            "not RBTTEXT_HB_BUDGET_GLYPH's ${RBTTEXT_HB_BUDGET_GLYPH}")
+endif ()
+target_compile_definitions(rbttext_harfbuzz PRIVATE "HB_BUDGET_GLYPH=((int64_t) ${RBTTEXT_HB_BUDGET_GLYPH})")
+set_property(SOURCE src/text/rbttext_atlas.cpp APPEND PROPERTY COMPILE_DEFINITIONS
+        RBTTEXT_HB_BUDGET_GLYPH=${RBTTEXT_HB_BUDGET_GLYPH})
 # Rabbittus Text reads a collection's header and a face's directory itself
 # before HarfBuzz does (card A99, src/text/rbttext.cpp's pre-read), in the
 # layout HarfBuzz reads with HB_NO_BEYOND_64K, which hb-config.hh sets while

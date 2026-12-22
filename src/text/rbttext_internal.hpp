@@ -297,8 +297,12 @@ struct rbttext_glyph_bounds
 };
 
 // Measures (and, with [pixels], generates) one outline glyph whose
-// arguments are checked. Throws std::bad_alloc.
+// arguments are checked. RBT_RESULT_LIMIT, with no message (the caller
+// words it), if its outline has more than [max_edges] edges (rbttext.h,
+// "Edges"), refused while it is drawn, before anything is generated.
+// Throws std::bad_alloc.
 RBT_RESULT rbttext_glyph_render(rbttext_face face, uint32_t glyph, double pixels_per_em, double distance_range,
-                             uint8_t *pixels, rbttext_glyph_bounds *out_bounds, RBTTEXT_ERROR *error);
+                             uint32_t max_edges, uint8_t *pixels, rbttext_glyph_bounds *out_bounds,
+                             RBTTEXT_ERROR *error);
 
 #endif // RBTTEXT_INTERNAL_HPP

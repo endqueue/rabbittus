@@ -16,14 +16,27 @@
 //      most, then laid out.
 // Selectors 0 to 5 set every cap of a face desc loosely (each type's
 // largest; LFF's max_points 1 << 22, never no cap, which a file of
-// references would take to tens of GB), so every input reads as it did
-// before the caps. From 6, each sets one cap tightly, the rest loose, under
-// its seed's count (a copy of one of the inputs above):
+// references would take to tens of GB; SHX's max_points 1 << 22 and
+// max_steps 1 << 18, the reader's old constants, never no cap, which a file
+// of subshapes would take to hours), so every input reads as it did before
+// the caps. From 6, each sets one cap tightly, the rest loose, under its
+// seed's count (a copy of one of the inputs above):
 //   6: a font file at max_faces 1 (seed: the collection);
 //   7: at max_tables 11 (font A, 12 tables); 8: at max_glyphs 8 (font A, 9
 //      glyphs); 9: at max_axes 1 (the variable font, 2 axes);
 //   10: an LFF font at max_points 8; 11: at max_glyphs 2 (3 glyphs);
-//   12: a font file's collection_index 1, loose caps (the collection).
+//   12: a font file's collection_index 1, loose caps (the collection);
+//   13: an SHX font at max_glyphs 4 (shx.bin, 5 glyphs); 14: at max_points
+//   43 (44 points); 15: at max_steps 16 (its costliest glyph, the S, takes
+//   17: a code 7, a code 9 list and a code 14 skip among them);
+//   16: a font file, its atlases at max_edges 3 (font A, whose glyphs have
+//   4; card A106: seed caps_edges.bin, font_a.bin with this first byte).
+// The corpus's varc_edges.bin is selector 0 over
+// tests/data/rbttext/rbttext_varc_edges.ttf, a VARC glyph of 4,000,000
+// edges at 'a': refused at LOOSE_EDGES, HarfBuzz's budget spent.
+// Every atlas but selector 16's caps a glyph at 1 << 16 edges
+// (LOOSE_EDGES), never no cap, which a VARC glyph would take to 1.6 GB and
+// twenty minutes, so the corpus's glyphs generate as they did before it.
 // Beyond not crashing, it checks:
 // - no create is refused as an invalid argument, so a cap left unset
 //   can't pass silently;
@@ -32,7 +45,10 @@
 // - a failed create or load leaves no object and a terminated message;
 // - a layout's glyphs, lines and runs index each other and the text;
 // - a stroke layout's segment count is what get_strokes() fills;
-// - an atlas saved and loaded again has the same glyphs and pages.
+// - an atlas saved and loaded again has the same glyphs and pages;
+// - under a tight max_edges, no desc is refused for it, each glyph is
+//   generated as under the loose cap or refused naming max_edges, and what
+//   a tight atlas holds a loose one holds alike.
 
 #include "rbtfuzz.hpp"
 
@@ -52,6 +68,8 @@ constexpr float PIXELS_PER_EM = 8.0f;
 constexpr float DISTANCE_RANGE = 2.0f;
 constexpr uint32_t PAGE = 64;
 constexpr uint32_t MAX_PAGES = 16;
+constexpr uint32_t LOOSE_EDGES = 1u << 16;
+constexpr uint32_t TIGHT_EDGES = 3;
 
 bool message_is_terminated(const RBTTEXT_ERROR &error)
 {
@@ -79,6 +97,16 @@ struct lff_caps
 };
 
 constexpr lff_caps LOOSE_LFF = {UINT64_MAX, UINT32_MAX, 1u << 22};
+
+struct shx_caps
+{
+    uint64_t max_data_size;
+    uint32_t max_glyphs;
+    uint32_t max_points;
+    uint32_t max_steps;
+};
+
+constexpr shx_caps LOOSE_SHX = {UINT64_MAX, UINT32_MAX, 1u << 22, 1u << 18};
 
 RBTTEXT_FACE_DESC face_desc(const uint8_t *data, size_t size, const outline_caps &caps)
 {
@@ -133,7 +161,7 @@ void check_outline_caps(rbttext_face face, const uint8_t *data, size_t size, con
     rbttext_face_destroy(again);
 }
 
-RBTTEXT_ATLAS_DESC atlas_settings(float pixels_per_em, float distance_range)
+RBTTEXT_ATLAS_DESC atlas_settings(float pixels_per_em, float distance_range, uint32_t max_edges)
 {
     RBTTEXT_ATLAS_DESC desc;
     memset(&desc, 0, sizeof(desc));
@@ -143,6 +171,7 @@ RBTTEXT_ATLAS_DESC atlas_settings(float pixels_per_em, float distance_range)
     desc.page_width = PAGE;
     desc.page_height = PAGE;
     desc.max_pages = MAX_PAGES;
+    desc.max_edges = max_edges;
     return desc;
 }
 
@@ -237,7 +266,7 @@ void fuzz_font(const uint8_t *data, size_t size, const outline_caps &caps)
     rbttext_chain chain = nullptr;
     rbttext_layout layout = lay_out(face, &chain);
 
-    RBTTEXT_ATLAS_DESC settings = atlas_settings(PIXELS_PER_EM, DISTANCE_RANGE);
+    RBTTEXT_ATLAS_DESC settings = atlas_settings(PIXELS_PER_EM, DISTANCE_RANGE, LOOSE_EDGES);
     rbttext_atlas atlas = nullptr;
     RBTFUZZ_CHECK(rbttext_atlas_create(&settings, &atlas, nullptr) == RBT_RESULT_OK);
     result = rbttext_atlas_add_layout(atlas, layout, &error);
@@ -286,6 +315,126 @@ void fuzz_font(const uint8_t *data, size_t size, const outline_caps &caps)
                        result == RBT_RESULT_OUT_OF_MEMORY);
     }
     rbttext_atlas_destroy(atlas);
+    rbttext_layout_destroy(layout);
+    rbttext_chain_destroy(chain);
+    rbttext_face_destroy(face);
+}
+
+// One glyph's generation at [max_edges]: its result, image and pixels
+// (filled only when [pixels] has room).
+RBT_RESULT generate_at(rbttext_face face, uint32_t glyph, uint32_t max_edges, std::vector<uint8_t> *pixels,
+                       RBTTEXT_GLYPH_IMAGE *out_image, RBTTEXT_ERROR *error)
+{
+    RBTTEXT_GLYPH_GENERATE_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.base.type = RBT_STRUCT_TYPE_TEXT_GLYPH_GENERATE_DESC;
+    desc.face = face;
+    desc.glyph = glyph;
+    desc.pixels_per_em = PIXELS_PER_EM;
+    desc.distance_range = DISTANCE_RANGE;
+    desc.max_edges = max_edges;
+    memset(out_image, 0, sizeof(*out_image));
+    out_image->base.type = RBT_STRUCT_TYPE_TEXT_GLYPH_IMAGE;
+    RBT_RESULT result = rbttext_generate_glyph(&desc, nullptr, 0, out_image, error);
+    if (result != RBT_RESULT_OK || !pixels)
+        return result;
+    pixels->assign((size_t)out_image->width * out_image->height * 4, 0);
+    if (pixels->empty())
+        return result;
+    return rbttext_generate_glyph(&desc, pixels->data(), pixels->size(), out_image, error);
+}
+
+// Field by field: a struct's padding needn't survive a copy.
+bool same_place(const RBTTEXT_ATLAS_GLYPH &a, const RBTTEXT_ATLAS_GLYPH &b)
+{
+    return a.page == b.page && a.x == b.x && a.y == b.y && a.width == b.width && a.height == b.height &&
+           a.plane_left == b.plane_left && a.plane_top == b.plane_top && a.plane_right == b.plane_right &&
+           a.plane_bottom == b.plane_bottom;
+}
+
+bool same_image(const RBTTEXT_GLYPH_IMAGE &a, const RBTTEXT_GLYPH_IMAGE &b)
+{
+    return a.width == b.width && a.height == b.height && a.plane_left == b.plane_left && a.plane_top == b.plane_top &&
+           a.plane_right == b.plane_right && a.plane_bottom == b.plane_bottom;
+}
+
+bool refused_for_edges(RBT_RESULT result, const RBTTEXT_ERROR &error)
+{
+    return result == RBT_RESULT_LIMIT && strstr(error.message, "max_edges") != nullptr;
+}
+
+// Selector 16: a font's layout generated into an atlas at max_edges 3 and
+// one at LOOSE_EDGES, then each glyph whose size pass fits a page alone at
+// both.
+void fuzz_edges(const uint8_t *data, size_t size)
+{
+    RBTTEXT_FACE_DESC desc = face_desc(data, size, LOOSE);
+    rbttext_face face = nullptr;
+    if (rbttext_face_create(&desc, &face, nullptr) != RBT_RESULT_OK)
+        return;
+    rbttext_chain chain = nullptr;
+    rbttext_layout layout = lay_out(face, &chain);
+
+    RBTTEXT_ATLAS_DESC tight_settings = atlas_settings(PIXELS_PER_EM, DISTANCE_RANGE, TIGHT_EDGES);
+    RBTTEXT_ATLAS_DESC loose_settings = atlas_settings(PIXELS_PER_EM, DISTANCE_RANGE, LOOSE_EDGES);
+    rbttext_atlas tight = nullptr;
+    rbttext_atlas loose = nullptr;
+    RBTFUZZ_CHECK(rbttext_atlas_create(&tight_settings, &tight, nullptr) == RBT_RESULT_OK);
+    RBTFUZZ_CHECK(rbttext_atlas_create(&loose_settings, &loose, nullptr) == RBT_RESULT_OK);
+    RBTTEXT_ERROR error;
+    RBT_RESULT result = rbttext_atlas_add_layout(tight, layout, &error);
+    RBTFUZZ_CHECK(message_is_terminated(error));
+    RBTFUZZ_CHECK(!(result == RBT_RESULT_INVALID_ARGUMENT && strstr(error.message, "max_edges")));
+    (void)rbttext_atlas_add_layout(loose, layout, nullptr);
+
+    const RBTTEXT_GLYPH *glyphs = nullptr;
+    uint32_t glyph_count = 0;
+    if (layout && rbttext_layout_get_glyphs(layout, &glyphs, &glyph_count) != RBT_RESULT_OK)
+        glyph_count = 0;
+    std::vector<uint8_t> loose_pixels, tight_pixels;
+    for (uint32_t i = 0; i < glyph_count; i++)
+    {
+        const uint32_t glyph = glyphs[i].glyph;
+        // What the tight atlas holds, the loose one holds alike.
+        RBTTEXT_ATLAS_GLYPH held, other;
+        memset(&held, 0, sizeof(held));
+        held.base.type = RBT_STRUCT_TYPE_TEXT_ATLAS_GLYPH;
+        other = held;
+        if (rbttext_atlas_find_glyph(tight, face, glyph, &held) == RBT_RESULT_OK)
+        {
+            RBTFUZZ_CHECK(rbttext_atlas_find_glyph(loose, face, glyph, &other) == RBT_RESULT_OK);
+            RBTFUZZ_CHECK(same_place(held, other));
+            if (held.width && held.height)
+            {
+                const void *a = nullptr;
+                const void *b = nullptr;
+                RBTFUZZ_CHECK(rbttext_atlas_get_page(tight, held.page, &a) == RBT_RESULT_OK);
+                RBTFUZZ_CHECK(rbttext_atlas_get_page(loose, other.page, &b) == RBT_RESULT_OK);
+                for (uint32_t row = 0; a && b && row < held.height; row++)
+                {
+                    const size_t at = ((size_t)(held.y + row) * PAGE + held.x) * 4;
+                    RBTFUZZ_CHECK(memcmp((const uint8_t *)a + at, (const uint8_t *)b + at, (size_t)held.width * 4) == 0);
+                }
+            }
+        }
+        // Alone: at the tight cap, the loose result or a refusal naming it.
+        RBTTEXT_GLYPH_IMAGE size_image;
+        RBT_RESULT sized = generate_at(face, glyph, LOOSE_EDGES, nullptr, &size_image, &error);
+        if (sized != RBT_RESULT_OK || size_image.width > PAGE || size_image.height > PAGE)
+            continue;
+        RBTTEXT_GLYPH_IMAGE loose_image, tight_image;
+        RBT_RESULT loose_result = generate_at(face, glyph, LOOSE_EDGES, &loose_pixels, &loose_image, &error);
+        RBT_RESULT tight_result = generate_at(face, glyph, TIGHT_EDGES, &tight_pixels, &tight_image, &error);
+        RBTFUZZ_CHECK(message_is_terminated(error));
+        RBTFUZZ_CHECK(tight_result == loose_result || refused_for_edges(tight_result, error));
+        if (tight_result == RBT_RESULT_OK && loose_result == RBT_RESULT_OK)
+        {
+            RBTFUZZ_CHECK(same_image(tight_image, loose_image));
+            RBTFUZZ_CHECK(tight_pixels == loose_pixels);
+        }
+    }
+    rbttext_atlas_destroy(loose);
+    rbttext_atlas_destroy(tight);
     rbttext_layout_destroy(layout);
     rbttext_chain_destroy(chain);
     rbttext_face_destroy(face);
@@ -401,7 +550,42 @@ void fuzz_lff(const uint8_t *data, size_t size, const lff_caps &caps)
     lay_out_strokes(face);
 }
 
-void fuzz_shx(const uint8_t *data, size_t size)
+// A stroke face's points, every glyph's summed.
+uint64_t stroke_points(rbttext_face face, uint32_t glyph_count)
+{
+    uint64_t points = 0;
+    for (uint32_t g = 0; g < glyph_count; g++)
+    {
+        const RbtVec2 *p = nullptr;
+        const RBTTEXT_STROKE_POLYLINE *l = nullptr;
+        uint32_t point_count = 0, polyline_count = 0;
+        if (rbttext_face_get_glyph_strokes(face, g, &p, &point_count, &l, &polyline_count) == RBT_RESULT_OK)
+            points += point_count;
+    }
+    return points;
+}
+
+// Two stroke faces' glyphs alike: each glyph's points and polylines.
+bool same_strokes(rbttext_face a, rbttext_face b, uint32_t glyph_count)
+{
+    for (uint32_t g = 0; g < glyph_count; g++)
+    {
+        const RbtVec2 *pa = nullptr, *pb = nullptr;
+        const RBTTEXT_STROKE_POLYLINE *la = nullptr, *lb = nullptr;
+        uint32_t pca = 0, pcb = 0, lca = 0, lcb = 0;
+        const RBT_RESULT ra = rbttext_face_get_glyph_strokes(a, g, &pa, &pca, &la, &lca);
+        const RBT_RESULT rb = rbttext_face_get_glyph_strokes(b, g, &pb, &pcb, &lb, &lcb);
+        if (ra != rb || pca != pcb || lca != lcb)
+            return false;
+        if (pca && memcmp(pa, pb, pca * sizeof(RbtVec2)) != 0)
+            return false;
+        if (lca && memcmp(la, lb, lca * sizeof(RBTTEXT_STROKE_POLYLINE)) != 0)
+            return false;
+    }
+    return true;
+}
+
+void fuzz_shx(const uint8_t *data, size_t size, const shx_caps &caps)
 {
     static const uint32_t high[1] = {0xE9};
     RBTTEXT_SHX_FACE_DESC desc;
@@ -412,14 +596,39 @@ void fuzz_shx(const uint8_t *data, size_t size)
     desc.high_codepoints = high;
     desc.high_codepoint_count = 1;
     desc.arc_tolerance = 0.01f;
+    desc.max_data_size = caps.max_data_size;
+    desc.max_glyphs = caps.max_glyphs;
+    desc.max_points = caps.max_points;
+    desc.max_steps = caps.max_steps;
     rbttext_face face = (rbttext_face)&desc; // must be overwritten
     RBTTEXT_ERROR error;
     RBT_RESULT result = rbttext_face_create_shx(&desc, &face, &error);
+    RBTFUZZ_CHECK(result != RBT_RESULT_INVALID_ARGUMENT);
     RBTFUZZ_CHECK(message_is_terminated(error));
     if (result != RBT_RESULT_OK)
     {
         RBTFUZZ_CHECK(face == nullptr);
         return;
+    }
+    // Within its caps: the file's glyphs and .notdef; its points.
+    const RBTTEXT_FACE_METRICS metrics = metrics_of(face);
+    RBTFUZZ_CHECK((uint64_t)metrics.glyph_count <= (uint64_t)caps.max_glyphs + 1);
+    RBTFUZZ_CHECK(stroke_points(face, metrics.glyph_count) <= caps.max_points);
+    if (caps.max_glyphs != LOOSE_SHX.max_glyphs || caps.max_points != LOOSE_SHX.max_points ||
+        caps.max_steps != LOOSE_SHX.max_steps)
+    {
+        desc.max_glyphs = LOOSE_SHX.max_glyphs;
+        desc.max_points = LOOSE_SHX.max_points;
+        desc.max_steps = LOOSE_SHX.max_steps;
+        rbttext_face again = nullptr;
+        RBTFUZZ_CHECK(rbttext_face_create_shx(&desc, &again, nullptr) == RBT_RESULT_OK);
+        if (again)
+        {
+            const RBTTEXT_FACE_METRICS other = metrics_of(again);
+            RBTFUZZ_CHECK(memcmp(&metrics, &other, sizeof(metrics)) == 0);
+            RBTFUZZ_CHECK(same_strokes(face, again, metrics.glyph_count));
+            rbttext_face_destroy(again);
+        }
     }
     lay_out_strokes(face);
 }
@@ -491,7 +700,7 @@ void fuzz_atlas(const uint8_t *data, size_t size)
     const size_t atlas_size = size - 4 - font_size;
     if (atlas_size > 0)
     {
-        RBTTEXT_ATLAS_DESC settings = atlas_settings(32.0f, 4.0f);
+        RBTTEXT_ATLAS_DESC settings = atlas_settings(32.0f, 4.0f, LOOSE_EDGES);
         RBTTEXT_ATLAS_LOAD_DESC load;
         memset(&load, 0, sizeof(load));
         load.base.type = RBT_STRUCT_TYPE_TEXT_ATLAS_LOAD_DESC;
@@ -527,6 +736,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         return 0;
     outline_caps caps = LOOSE;
     lff_caps tight_lff = LOOSE_LFF;
+    shx_caps tight_shx = LOOSE_SHX;
     switch (data[0])
     {
     case 0:
@@ -542,7 +752,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         fuzz_lff(data + 1, size - 1, LOOSE_LFF);
         break;
     case 4:
-        fuzz_shx(data + 1, size - 1);
+        fuzz_shx(data + 1, size - 1, LOOSE_SHX);
         break;
     case 5:
         fuzz_variable(data + 1, size - 1);
@@ -574,6 +784,21 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     case 12:
         caps.collection_index = 1;
         fuzz_font(data + 1, size - 1, caps);
+        break;
+    case 13:
+        tight_shx.max_glyphs = 4;
+        fuzz_shx(data + 1, size - 1, tight_shx);
+        break;
+    case 14:
+        tight_shx.max_points = 43;
+        fuzz_shx(data + 1, size - 1, tight_shx);
+        break;
+    case 15:
+        tight_shx.max_steps = 16;
+        fuzz_shx(data + 1, size - 1, tight_shx);
+        break;
+    case 16:
+        fuzz_edges(data + 1, size - 1);
         break;
     default:
         break;

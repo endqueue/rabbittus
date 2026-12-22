@@ -480,14 +480,30 @@ static void stroke_metrics(rbttext_face_t *face, const RBTTEXT_STROKE_METRICS &m
 
 // Copies [source] into [face]'s arrays, each glyph's points and polylines
 // a block of their own, with y turned down; then sorts the character map
-// and refuses two glyphs with one codepoint.
+// and refuses two glyphs with one codepoint. Each array is reserved at the
+// count it will hold before anything is copied, so none grows past it (a
+// reader's caps bound the points and polylines; card A105).
 static RBT_RESULT fill_stroke(rbttext_face_t *face, const stroke_source &source, RBTTEXT_ERROR *error)
 {
     face->kind = RBTTEXT_FACE_KIND_STROKE;
+    uint64_t polyline_total = 0, point_total = 0;
+    for (uint32_t i = 0; i < source.glyph_count; i++)
+    {
+        const RBTTEXT_STROKE_GLYPH &g = source.glyphs[i];
+        polyline_total += g.polyline_count;
+        for (uint32_t p = 0; p < g.polyline_count; p++)
+            point_total += source.polylines[g.first_polyline + p].point_count;
+    }
+    if (polyline_total > SIZE_MAX / sizeof(RBTTEXT_STROKE_POLYLINE) || point_total > SIZE_MAX / sizeof(RbtVec2))
+        return rbttext_out_of_memory(error, "copying the points");
     if (face->glyphs.reserve(source.glyph_count) != EQ_SUCCESS)
         return rbttext_out_of_memory(error, "copying the glyphs");
     if (face->cmap.reserve(source.glyph_count) != EQ_SUCCESS)
         return rbttext_out_of_memory(error, "copying the glyphs");
+    if (face->polylines.reserve((size_t)polyline_total) != EQ_SUCCESS)
+        return rbttext_out_of_memory(error, "copying the polylines");
+    if (face->points.reserve((size_t)point_total) != EQ_SUCCESS)
+        return rbttext_out_of_memory(error, "copying the points");
     for (uint32_t i = 0; i < source.glyph_count; i++)
     {
         const RBTTEXT_STROKE_GLYPH &g = source.glyphs[i];
@@ -1078,6 +1094,17 @@ extern "C"
             return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's line_gap is not finite");
         if (d.line_gap < 0.0f)
             return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's line_gap is negative");
+        if (d.max_data_size == 0)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's max_data_size is 0");
+        if (d.max_glyphs == 0)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's max_glyphs is 0");
+        if (d.max_points == 0)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's max_points is 0");
+        if (d.max_steps == 0)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's max_steps is 0");
+        if (d.data_size > d.max_data_size)
+            return rbttext_fail(out_error, RBT_RESULT_LIMIT, "desc's data_size %llu is over its max_data_size of %llu",
+                               (unsigned long long)d.data_size, (unsigned long long)d.max_data_size);
         rbttext_stroke_font font;
         float descender = 0.0f;
         if (RBT_RESULT result = rbttext_read_shx(d, font, &descender, out_error))

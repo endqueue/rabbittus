@@ -37,6 +37,13 @@ static int failures = 0;
 #define EXPECTED_STROKES_CRC 0x7520233Au
 #define EXPECTED_VARIABLE_CRC 0x22AA3A3Cu
 #define EXPECTED_ATLAS_SIZE 66192u
+// Added 2026-12-22 (card A106), recorded on the Fedora desktop (GCC 15,
+// x86-64), Debug and Release: each glyph's least max_edges that is OK
+// (rbttext.h, "Edges"), the count compared on every machine. The layout's
+// glyphs in its order, as little-endian uint32s, by CRC-32; the variable
+// 'a''s as a number.
+#define EXPECTED_LEAST_EDGES_CRC 0x3BD4512Du // 4 a rectangle, 1 a space or the empty .notdef
+#define EXPECTED_VARIABLE_LEAST_EDGES 47u
 
 static uint32_t crc32_of(uint32_t crc, const void *data, size_t size)
 {
@@ -75,6 +82,41 @@ static uint8_t *read_file(const char *dir, const char *name, size_t *out_size)
     }
     fclose(file);
     return data;
+}
+
+// Whether [glyph]'s size pass (pixels NULL) is OK at [max_edges].
+static bool size_ok(rbttext_face face, uint32_t glyph, float pixels_per_em, float distance_range, uint32_t max_edges)
+{
+    RBTTEXT_GLYPH_GENERATE_DESC gd;
+    memset(&gd, 0, sizeof(gd));
+    gd.base.type = RBT_STRUCT_TYPE_TEXT_GLYPH_GENERATE_DESC;
+    gd.face = face;
+    gd.glyph = glyph;
+    gd.pixels_per_em = pixels_per_em;
+    gd.distance_range = distance_range;
+    gd.max_edges = max_edges;
+    RBTTEXT_GLYPH_IMAGE image;
+    memset(&image, 0, sizeof(image));
+    image.base.type = RBT_STRUCT_TYPE_TEXT_GLYPH_IMAGE;
+    return rbttext_generate_glyph(&gd, NULL, 0, &image, NULL) == RBT_RESULT_OK;
+}
+
+// The least max_edges at which [glyph]'s size pass is OK, by bisection
+// over 1 to UINT32_MAX; 0 if it isn't OK at UINT32_MAX.
+static uint32_t least_edges(rbttext_face face, uint32_t glyph, float pixels_per_em, float distance_range)
+{
+    if (!size_ok(face, glyph, pixels_per_em, distance_range, UINT32_MAX))
+        return 0;
+    uint32_t lo = 1, hi = UINT32_MAX;
+    while (lo < hi)
+    {
+        const uint32_t mid = lo + (hi - lo) / 2;
+        if (size_ok(face, glyph, pixels_per_em, distance_range, mid))
+            hi = mid;
+        else
+            lo = mid + 1;
+    }
+    return lo;
 }
 
 // Every stroke point of [face]'s glyphs for [codepoints], as bytes.
@@ -179,6 +221,7 @@ int main(int argc, char **argv)
     atlas_desc.page_width = 128;
     atlas_desc.page_height = 128;
     atlas_desc.max_pages = 8;
+    atlas_desc.max_edges = UINT32_MAX; // no cap: the test's own fonts
     rbttext_atlas atlas = NULL;
     CHECK(rbttext_atlas_create(&atlas_desc, &atlas, NULL) == RBT_RESULT_OK);
     CHECK(rbttext_atlas_add_layout(atlas, layout, NULL) == RBT_RESULT_OK);
@@ -193,6 +236,19 @@ int main(int argc, char **argv)
         atlas_crc = crc32_of(0, saved, (size_t)saved_size);
     }
 
+    // Each layout glyph's least cap, at the atlas's settings.
+    uint32_t least_crc = 0;
+    printf("rbttext_bits_tests: least max_edges, by glyph:");
+    for (uint32_t i = 0; i < glyph_count; i++)
+    {
+        const uint32_t least = least_edges(faces[glyphs[i].face_index], glyphs[i].glyph, atlas_desc.pixels_per_em,
+                                           atlas_desc.distance_range);
+        const uint8_t bytes[4] = {(uint8_t)least, (uint8_t)(least >> 8), (uint8_t)(least >> 16), (uint8_t)(least >> 24)};
+        least_crc = crc32_of(least_crc, bytes, 4);
+        printf(" %u", least);
+    }
+    printf("\n");
+
     printf("rbttext_bits_tests: layout of %u glyphs, %u lines, %u runs: CRC-32 %08X (expected %08X)\n", glyph_count,
            line_count, run_count, layout_crc, EXPECTED_LAYOUT_CRC);
     printf("rbttext_bits_tests: saved atlas of %llu bytes: CRC-32 %08X (expected %08X)\n",
@@ -200,6 +256,8 @@ int main(int argc, char **argv)
     CHECK(layout_crc == EXPECTED_LAYOUT_CRC);
     CHECK(saved_size == EXPECTED_ATLAS_SIZE);
     CHECK(atlas_crc == EXPECTED_ATLAS_CRC);
+    printf("rbttext_bits_tests: least max_edges: CRC-32 %08X (expected %08X)\n", least_crc, EXPECTED_LEAST_EDGES_CRC);
+    CHECK(least_crc == EXPECTED_LEAST_EDGES_CRC);
 
     // The CAD readers' arcs: awkward bulges and a fine tolerance in LFF;
     // octant, fractional and bulge arcs in SHX.
@@ -239,6 +297,10 @@ int main(int argc, char **argv)
         d.data = shx;
         d.data_size = sizeof(shx);
         d.arc_tolerance = 0.0007f;
+        d.max_data_size = UINT64_MAX;
+        d.max_glyphs = UINT32_MAX;
+        d.max_points = UINT32_MAX;
+        d.max_steps = UINT32_MAX;
         rbttext_face face = NULL;
         CHECK(rbttext_face_create_shx(&d, &face, NULL) == RBT_RESULT_OK);
         const uint32_t cps[1] = {0x41};
@@ -248,6 +310,7 @@ int main(int argc, char **argv)
     }
     // A variable font between its masters: Roboto's 'a' at weight 637.
     uint32_t variable = 0;
+    uint32_t variable_least = 0;
     {
         size_t size_v = 0;
         uint8_t *font_v = read_file(argv[1], "rbttext_variable_abc.ttf", &size_v);
@@ -278,6 +341,7 @@ int main(int argc, char **argv)
             gd.glyph = glyph;
             gd.pixels_per_em = 37.3f;
             gd.distance_range = 4.7f;
+            gd.max_edges = UINT32_MAX;
             RBTTEXT_GLYPH_IMAGE image;
             memset(&image, 0, sizeof(image));
             image.base.type = RBT_STRUCT_TYPE_TEXT_GLYPH_IMAGE;
@@ -287,6 +351,7 @@ int main(int argc, char **argv)
             if (pixels && rbttext_generate_glyph(&gd, pixels, bytes, &image, NULL) == RBT_RESULT_OK)
                 variable = crc32_of(0, pixels, bytes);
             free(pixels);
+            variable_least = least_edges(face, glyph, gd.pixels_per_em, gd.distance_range);
         }
         rbttext_face_destroy(face);
         free(font_v);
@@ -295,6 +360,9 @@ int main(int argc, char **argv)
     printf("rbttext_bits_tests: variable 'a': CRC-32 %08X (expected %08X)\n", variable, EXPECTED_VARIABLE_CRC);
     CHECK(strokes == EXPECTED_STROKES_CRC);
     CHECK(variable == EXPECTED_VARIABLE_CRC);
+    printf("rbttext_bits_tests: variable 'a''s least max_edges: %u (expected %u)\n", variable_least,
+           EXPECTED_VARIABLE_LEAST_EDGES);
+    CHECK(variable_least == EXPECTED_VARIABLE_LEAST_EDGES);
 
     free(saved);
     rbttext_atlas_destroy(atlas);

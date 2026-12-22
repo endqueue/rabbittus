@@ -1,4 +1,5 @@
 #include "rbttext_internal.hpp"
+#include <algorithm>
 #include <math.h>
 #include <string.h>
 #include <utility>
@@ -20,6 +21,15 @@ static const int MAX_ARC_DEPTH = 16; // halvings of one arc, a design bound
 
 namespace
 {
+// Where the SHX reader is, for its caps' messages: the shape whose glyph
+// runs, and the subshape running in it when nesting is above 0.
+struct shx_where_t
+{
+    uint32_t glyph = 0;
+    uint32_t shape = 0;
+    int nesting = 0;
+};
+
 struct pen_t
 {
     rbttext_stroke_font *font;
@@ -27,11 +37,11 @@ struct pen_t
     double tolerance;     // in file units
     uint32_t line_start;  // the open polyline's first point, or UINT32_MAX
     RBTTEXT_ERROR *error;
-    uint64_t max_points;  // the font's points, at most
-    // The caller's cap (LFF's max_points, refused as RBT_RESULT_LIMIT naming
-    // the line), or the reader's own constant (SHX's, as no font).
-    bool caller_cap;
-    const uint32_t *line; // the line read, for the caller's cap's message
+    uint64_t max_points;  // the caller's cap on the font's points
+    // For the cap's message (RBT_RESULT_LIMIT): LFF's line read, or SHX's
+    // place; one of them set.
+    const uint32_t *line;
+    const shx_where_t *shx;
     RBT_RESULT failed = RBT_RESULT_OK;
 };
 } // namespace
@@ -41,12 +51,16 @@ static bool pen_room(pen_t &pen)
 {
     if (pen.font->points.count < pen.max_points)
         return true;
-    if (pen.caller_cap)
+    if (pen.shx && pen.shx->nesting > 0)
+        pen.failed = rbttext_fail(pen.error, RBT_RESULT_LIMIT,
+                                 "shape %u: the font holds more than its max_points of %u points, in subshape %u",
+                                 pen.shx->glyph, (unsigned)pen.max_points, pen.shx->shape);
+    else if (pen.shx)
+        pen.failed = rbttext_fail(pen.error, RBT_RESULT_LIMIT, "shape %u: the font holds more than its max_points of %u points",
+                                 pen.shx->glyph, (unsigned)pen.max_points);
+    else
         pen.failed = rbttext_fail(pen.error, RBT_RESULT_LIMIT, "line %u: the font holds more than its max_points of %u points",
                                  *pen.line, (unsigned)pen.max_points);
-    else
-        pen.failed = rbttext_fail(pen.error, RBT_RESULT_TEXT_NOT_A_FONT, "the font draws more than %u points",
-                                 (unsigned)pen.max_points);
     return false;
 }
 
@@ -343,7 +357,7 @@ RBT_RESULT rbttext_read_lff(const RBTTEXT_LFF_FACE_DESC &d, rbttext_stroke_font 
     uint32_t line_number = 0;
     pen_t pen{&font,       1.0 / (double)d.units_per_em, (double)d.arc_tolerance * (double)d.units_per_em,
               UINT32_MAX,  error,                        d.max_points,
-              true,        &line_number};
+              &line_number, nullptr};
     bool in_glyph = false;
     bool have_space = false;
     RBTTEXT_STROKE_GLYPH glyph = {};
@@ -559,11 +573,13 @@ RBT_RESULT rbttext_read_lff(const RBTTEXT_LFF_FACE_DESC &d, rbttext_stroke_font 
 
 // ---- SHX ---------------------------------------------------------------------------
 
-// Too much for any font: an SHX file asking for more is refused, not
-// followed. The reader's own constants, not caps of the caller's (card A99's
-// SHX follow-up).
-static const uint64_t SHX_MAX_POINTS = 1u << 22;
-static const uint32_t SHX_MAX_STEPS = 1u << 18; // commands a glyph
+// The format's own bounds: shape numbers are 16 bits, and subshapes nest
+// and the position stack holds only so far. What a file may cost beyond
+// them is the caller's caps (the desc's max_glyphs, max_points and
+// max_steps; card A105).
+static const uint32_t SHX_MAX_SHAPES = 65536;
+static const int SHX_MAX_NESTING = 8;
+static const int SHX_STACK_SIZE = 16;
 
 namespace
 {
@@ -580,8 +596,17 @@ struct shx_t
     const uint8_t *data;
     uint32_t size;
     bool unifont = false;
+    uint32_t max_steps = 0;    // the caller's, a glyph's; UINT32_MAX never compared
     eq::array<shape_t> shapes;
     eq::array<uint32_t> index; // shape number to shapes' index, or UINT32_MAX
+};
+
+// A shape that draws a codepoint: one of the face's glyphs, in file order.
+struct glyph_shape_t
+{
+    uint32_t codepoint;
+    uint32_t order; // among the glyphs
+    uint32_t number;
 };
 
 struct turtle_t
@@ -589,10 +614,11 @@ struct turtle_t
     double x = 0.0, y = 0.0;
     double scale = 1.0;
     bool down = true;
-    double stack_x[16];
-    double stack_y[16];
-    int depth = 0; // pushed
-    uint32_t steps = 0;
+    double stack_x[SHX_STACK_SIZE];
+    double stack_y[SHX_STACK_SIZE];
+    int depth = 0;       // pushed
+    uint64_t steps = 0;  // the glyph's, so no count wraps
+    shx_where_t where;
 };
 } // namespace
 
@@ -693,10 +719,32 @@ static int8_t s8(uint8_t b)
 
 static RBT_RESULT shx_run(const shx_t &shx, uint32_t number, int nesting, turtle_t &t, pen_t &pen, RBTTEXT_ERROR *error);
 
-// How many bytes the command at [at] takes, for code 14's skip; 0 if it
-// runs past [end].
-static uint32_t shx_command_size(const shx_t &shx, uint32_t at, uint32_t end)
+// One step of the glyph's (the desc's max_steps says what one is), refused
+// when the glyph has already taken max_steps.
+static RBT_RESULT shx_step(const shx_t &shx, turtle_t &t, RBTTEXT_ERROR *error)
 {
+    if (shx.max_steps != UINT32_MAX && t.steps >= shx.max_steps)
+    {
+        if (t.where.nesting > 0)
+            return rbttext_fail(error, RBT_RESULT_LIMIT, "shape %u takes more than its max_steps of %u steps, in subshape %u",
+                               t.where.glyph, shx.max_steps, t.where.shape);
+        return rbttext_fail(error, RBT_RESULT_LIMIT, "shape %u takes more than its max_steps of %u steps", t.where.glyph,
+                           shx.max_steps);
+    }
+    t.steps++;
+    return RBT_RESULT_OK;
+}
+
+// How many bytes the command at [at] takes, for code 14's skip, into
+// [out_size]: 0 if it runs past [end]. The command is a step as if it ran,
+// and each entry of a code 9 or 13 list one more (its 0,0 not), counted as
+// the list is walked.
+static RBT_RESULT shx_skip_size(const shx_t &shx, uint32_t at, uint32_t end, turtle_t &t, uint32_t *out_size,
+                                RBTTEXT_ERROR *error)
+{
+    *out_size = 0;
+    if (RBT_RESULT result = shx_step(shx, t, error))
+        return result;
     const uint8_t *d = shx.data;
     const uint8_t code = d[at];
     uint32_t size;
@@ -728,25 +776,31 @@ static uint32_t shx_command_size(const shx_t &shx, uint32_t at, uint32_t end)
         for (;;)
         {
             if (end - i < 2)
-                return 0;
+                return RBT_RESULT_OK;
             if (d[i] == 0 && d[i + 1] == 0)
-                return i + 2 - at;
+            {
+                *out_size = i + 2 - at;
+                return RBT_RESULT_OK;
+            }
+            if (RBT_RESULT result = shx_step(shx, t, error))
+                return result;
             i += code == 9 ? 2 : 3;
             if (i > end)
-                return 0;
+                return RBT_RESULT_OK;
         }
     }
     default:
         size = 1;
         break;
     }
-    return end - at >= size ? size : 0;
+    *out_size = end - at >= size ? size : 0;
+    return RBT_RESULT_OK;
 }
 
 static RBT_RESULT shx_run(const shx_t &shx, uint32_t number, int nesting, turtle_t &t, pen_t &pen, RBTTEXT_ERROR *error)
 {
-    if (nesting > 8)
-        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "subshapes nest past 8 deep");
+    if (nesting > SHX_MAX_NESTING)
+        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "subshapes nest past %d deep", SHX_MAX_NESTING);
     if (number >= shx.index.count || shx.index[number] == UINT32_MAX)
         return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "a shape draws shape %u, which the file hasn't", number);
     const shape_t &shape = shx.shapes[shx.index[number]];
@@ -754,11 +808,12 @@ static RBT_RESULT shx_run(const shx_t &shx, uint32_t number, int nesting, turtle
     uint32_t at = shape.offset;
     const uint32_t end = shape.offset + shape.size;
     auto cut = [&]() { return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "shape %u is cut short", number); };
+    t.where.shape = number;
+    t.where.nesting = nesting;
     while (at < end)
     {
-        if (++t.steps > SHX_MAX_STEPS)
-            return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "shape %u takes more than %u steps", number,
-                               (unsigned)SHX_MAX_STEPS);
+        if (RBT_RESULT result = shx_step(shx, t, error))
+            return result;
         const uint8_t code = d[at];
         if (code >= 16)
         {
@@ -794,8 +849,8 @@ static RBT_RESULT shx_run(const shx_t &shx, uint32_t number, int nesting, turtle
             at += 2;
             break;
         case 5:
-            if (t.depth >= 16)
-                return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "shape %u pushes past 16", number);
+            if (t.depth >= SHX_STACK_SIZE)
+                return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "shape %u pushes past %d", number, SHX_STACK_SIZE);
             t.stack_x[t.depth] = t.x;
             t.stack_y[t.depth] = t.y;
             t.depth++;
@@ -820,6 +875,8 @@ static RBT_RESULT shx_run(const shx_t &shx, uint32_t number, int nesting, turtle
             const uint32_t sub = shx.unifont ? (uint32_t)d[at + 1] << 8 | d[at + 2] : d[at + 1];
             if (RBT_RESULT result = shx_run(shx, sub, nesting + 1, t, pen, error))
                 return result;
+            t.where.shape = number;
+            t.where.nesting = nesting;
             at += size;
             break;
         }
@@ -840,6 +897,8 @@ static RBT_RESULT shx_run(const shx_t &shx, uint32_t number, int nesting, turtle
                 at += 2;
                 if (dx == 0 && dy == 0)
                     break;
+                if (RBT_RESULT result = shx_step(shx, t, error))
+                    return result;
                 if (!shx_move(pen, t, s8(dx) * t.scale, s8(dy) * t.scale))
                     return pen.failed;
             }
@@ -905,6 +964,8 @@ static RBT_RESULT shx_run(const shx_t &shx, uint32_t number, int nesting, turtle
                 }
                 if (end - at < 3)
                     return cut();
+                if (RBT_RESULT result = shx_step(shx, t, error))
+                    return result;
                 if (!shx_arc(pen, t, s8(d[at]) * t.scale, s8(d[at + 1]) * t.scale, s8(d[at + 2]) / 127.0))
                     return pen.failed;
                 at += 3;
@@ -916,7 +977,9 @@ static RBT_RESULT shx_run(const shx_t &shx, uint32_t number, int nesting, turtle
             at++;
             if (at >= end)
                 return cut();
-            const uint32_t size = shx_command_size(shx, at, end);
+            uint32_t size = 0;
+            if (RBT_RESULT result = shx_skip_size(shx, at, end, t, &size, error))
+                return result;
             if (size == 0)
                 return cut();
             at += size;
@@ -967,7 +1030,8 @@ RBT_RESULT rbttext_read_shx(const RBTTEXT_SHX_FACE_DESC &d, rbttext_stroke_font 
     shx_t shx;
     shx.data = (const uint8_t *)d.data;
     shx.size = (uint32_t)d.data_size;
-    if (shx.index.resize(65536) != EQ_SUCCESS)
+    shx.max_steps = d.max_steps;
+    if (shx.index.resize(SHX_MAX_SHAPES) != EQ_SUCCESS)
         return rbttext_out_of_memory(error, "reading the SHX font");
     for (uint32_t &i : shx.index)
         i = UINT32_MAX;
@@ -1040,11 +1104,16 @@ RBT_RESULT rbttext_read_shx(const RBTTEXT_SHX_FACE_DESC &d, rbttext_stroke_font 
         return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "the font's above height is 0");
     *out_descender = -(float)below / (float)above;
 
-    pen_t pen{&font, 1.0 / (double)above, (double)d.arc_tolerance * (double)above, UINT32_MAX, error, SHX_MAX_POINTS,
-              false, nullptr};
+    // The glyphs: each shape that draws a codepoint, in file order, the one
+    // past max_glyphs refused before any shape runs. Controls (and the line
+    // feed shape) are subshapes only.
+    eq::array<glyph_shape_t> glyph_shapes;
+    if (glyph_shapes.reserve(shx.shapes.count) != EQ_SUCCESS)
+        return rbttext_out_of_memory(error, "reading the SHX font");
+    bool past_cap = false;
+    uint32_t past_number = 0;
     for (const shape_t &shape : shx.shapes)
     {
-        // Controls (and the line feed shape) are subshapes only.
         if (shape.number < 32)
             continue;
         uint32_t codepoint;
@@ -1058,15 +1127,65 @@ RBT_RESULT rbttext_read_shx(const RBTTEXT_SHX_FACE_DESC &d, rbttext_stroke_font 
             continue;
         if (!rbttext_is_valid_codepoint(codepoint))
             continue;
-        bool twice = false;
-        for (const RBTTEXT_STROKE_GLYPH &g : font.glyphs)
-            twice = twice || g.codepoint == codepoint;
-        if (twice)
-            return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "two shapes draw U+%04X", codepoint);
+        if (glyph_shapes.count == d.max_glyphs)
+        {
+            past_cap = true;
+            past_number = shape.number;
+            break;
+        }
+        const glyph_shape_t g = {codepoint, (uint32_t)glyph_shapes.count, shape.number};
+        if (glyph_shapes.push(g) != EQ_SUCCESS)
+            return rbttext_out_of_memory(error, "reading the SHX font");
+    }
+    // A codepoint two of them draw, found by sorting a copy (only a shapes
+    // 1.0 or 1.1 file can repeat one, by high_codepoints: a unifont's is its
+    // shape number, which add_shape() refuses twice). The repeat refused is
+    // the first in file order whose codepoint an earlier glyph drew; it comes
+    // before the shape past the cap, which isn't among them.
+    {
+        eq::array<glyph_shape_t> sorted;
+        if (sorted.reserve(glyph_shapes.count) != EQ_SUCCESS)
+            return rbttext_out_of_memory(error, "reading the SHX font");
+        for (const glyph_shape_t &g : glyph_shapes)
+        {
+            if (sorted.push(g) != EQ_SUCCESS)
+                return rbttext_out_of_memory(error, "reading the SHX font");
+        }
+        std::sort(sorted.begin(), sorted.end(), [](const glyph_shape_t &a, const glyph_shape_t &b) {
+            if (a.codepoint != b.codepoint)
+                return a.codepoint < b.codepoint;
+            return a.order < b.order;
+        });
+        size_t repeat = 0; // in sorted; 0 for none (the first can't be one)
+        for (size_t i = 1; i < sorted.count; i++)
+        {
+            if (sorted[i].codepoint == sorted[i - 1].codepoint && (repeat == 0 || sorted[i].order < sorted[repeat].order))
+                repeat = i;
+        }
+        // The earliest repeat is its codepoint's second glyph, so the one
+        // before it in sorted is the first to draw it.
+        if (repeat != 0)
+            return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "shape %u draws U+%04X, which shape %u drew",
+                               sorted[repeat].number, sorted[repeat].codepoint, sorted[repeat - 1].number);
+    }
+    if (past_cap)
+        return rbttext_fail(error, RBT_RESULT_LIMIT, "shape %u: the file holds more than its max_glyphs of %u glyphs",
+                           past_number, d.max_glyphs);
+    if (glyph_shapes.count == 0)
+        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "no shape of the file draws a codepoint");
+    if (font.glyphs.reserve(glyph_shapes.count) != EQ_SUCCESS)
+        return rbttext_out_of_memory(error, "reading the SHX font");
+
+    pen_t pen{&font, 1.0 / (double)above, (double)d.arc_tolerance * (double)above, UINT32_MAX, error, d.max_points,
+              nullptr, nullptr};
+    for (const glyph_shape_t &shape : glyph_shapes)
+    {
         RBTTEXT_STROKE_GLYPH glyph = {};
-        glyph.codepoint = codepoint;
+        glyph.codepoint = shape.codepoint;
         glyph.first_polyline = (uint32_t)font.polylines.count;
         turtle_t t;
+        t.where.glyph = shape.number;
+        pen.shx = &t.where;
         if (RBT_RESULT result = shx_run(shx, shape.number, 0, t, pen, error))
             return result;
         if (!pen_end(pen))
@@ -1077,7 +1196,5 @@ RBT_RESULT rbttext_read_shx(const RBTTEXT_SHX_FACE_DESC &d, rbttext_stroke_font 
         if (font.glyphs.push(glyph) != EQ_SUCCESS)
             return rbttext_out_of_memory(error, "reading the SHX font");
     }
-    if (font.glyphs.count == 0)
-        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "no shape of the file draws a codepoint");
     return RBT_RESULT_OK;
 }

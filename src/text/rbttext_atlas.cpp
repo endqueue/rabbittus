@@ -17,48 +17,124 @@
 
 // ---- Outlines -------------------------------------------------------------------
 
-// What the draw callbacks build: a shape in em units, y up.
+#ifndef RBTTEXT_HB_BUDGET_GLYPH
+#error "RBTTEXT_HB_BUDGET_GLYPH is set by CMakeLists.txt, with HarfBuzz's HB_BUDGET_GLYPH"
+#endif
+
+// HarfBuzz's own per-glyph work budget, which CMakeLists.txt sets on
+// rbttext_harfbuzz from the same value: the live budget handed to HarfBuzz
+// starts there, so a glyph within its cap is drawn as HarfBuzz's own budget
+// draws it. Never started lower: a budget run out cuts an outline silently.
+static const int64_t GLYPH_BUDGET = (int64_t)RBTTEXT_HB_BUDGET_GLYPH;
+
+// What the draw callbacks build: a shape in em units, y up, its edges
+// counted against the cap as they are built (rbttext.h, "Edges"). A
+// contour is added to the shape at its first edge, not at its move_to, so a
+// contour with no edge never reaches msdfgen, whose overlapping contour
+// combiner walks every contour at every pixel: with this, contours are at
+// most the edges. An empty contour has winding 0 and no distance, and
+// edgeColoringSimple() skips it, so no pixel changes.
 struct outline_builder
 {
     msdfgen::Shape *shape;
-    msdfgen::Contour *contour;
+    msdfgen::Contour *contour; // the open contour, once it has an edge
     msdfgen::Point2 last;
-    double scale; // em per font unit
-    bool failed;  // out of memory in a callback, which can't throw through HarfBuzz
+    double scale;       // em per font unit
+    uint64_t max_edges; // the desc's cap
+    uint64_t edges;     // counted so far, in 64 bits so UINT32_MAX is never passed
+    uint32_t segments;  // the open contour's
+    bool open;          // a contour is open: a move_to and no close yet
+    bool failed;        // out of memory in a callback, which can't throw through HarfBuzz
+    bool refused;       // past the cap: nothing more is built
+    int64_t budget;     // HarfBuzz's live work budget, 0 once refused
 };
+
+// Marks the glyph refused: nothing more is built, and HarfBuzz is told its
+// budget is spent, so a VARC glyph skips its other components.
+static void refuse(outline_builder *b)
+{
+    b->refused = true;
+    b->budget = 0;
+}
+
+// Counts one edge about to be built; false, the glyph refused, if it would
+// take the count past the cap.
+static bool count_edge(outline_builder *b)
+{
+    if (b->edges + 1 > b->max_edges)
+    {
+        refuse(b);
+        return false;
+    }
+    b->edges++;
+    b->segments++;
+    return true;
+}
+
+// Ends the open contour: one of one or two segments counts 3 a segment,
+// since msdfgen splits each in thirds (one segment in Shape::normalize(),
+// two in edgeColoringSimple()), so it adds 2 a segment more.
+static void close_contour(outline_builder *b)
+{
+    const uint32_t segments = b->segments;
+    b->open = false;
+    b->contour = nullptr;
+    b->segments = 0;
+    if (b->failed || b->refused)
+        return;
+    if (segments == 1 || segments == 2)
+    {
+        const uint64_t more = 2 * (uint64_t)segments;
+        if (b->edges + more > b->max_edges)
+            refuse(b);
+        else
+            b->edges += more;
+    }
+}
 
 static msdfgen::Point2 em_point(const outline_builder *b, float x, float y)
 {
     return msdfgen::Point2((double)x * b->scale, (double)y * b->scale);
 }
 
+// Adds [edge] to the open contour, the contour to the shape first if it
+// has none yet. Throws std::bad_alloc.
+static void add_edge(outline_builder *b, const msdfgen::EdgeHolder &edge)
+{
+    if (!b->contour)
+        b->contour = &b->shape->addContour();
+    b->contour->addEdge(edge);
+}
+
+static bool stopped(const outline_builder *b)
+{
+    return b->failed || b->refused || !b->open;
+}
+
 static void move_to(hb_draw_funcs_t *, void *data, hb_draw_state_t *, float x, float y, void *)
 {
     outline_builder *b = (outline_builder *)data;
-    if (b->failed)
+    if (b->failed || b->refused)
         return;
-    try
-    {
-        b->contour = &b->shape->addContour();
-        b->last = em_point(b, x, y);
-    }
-    catch (const std::bad_alloc &)
-    {
-        b->failed = true;
-    }
+    if (b->open)
+        close_contour(b); // HarfBuzz closes every path itself; this is defensive
+    b->open = true;
+    b->last = em_point(b, x, y);
 }
 
 static void line_to(hb_draw_funcs_t *, void *data, hb_draw_state_t *, float x, float y, void *)
 {
     outline_builder *b = (outline_builder *)data;
-    if (b->failed || !b->contour)
+    if (stopped(b))
         return;
     msdfgen::Point2 to = em_point(b, x, y);
     if (to == b->last)
         return; // a zero-length edge has no direction
+    if (!count_edge(b))
+        return;
     try
     {
-        b->contour->addEdge(msdfgen::EdgeHolder(b->last, to));
+        add_edge(b, msdfgen::EdgeHolder(b->last, to));
         b->last = to;
     }
     catch (const std::bad_alloc &)
@@ -71,15 +147,17 @@ static void quadratic_to(hb_draw_funcs_t *, void *data, hb_draw_state_t *, float
                          void *)
 {
     outline_builder *b = (outline_builder *)data;
-    if (b->failed || !b->contour)
+    if (stopped(b))
         return;
     msdfgen::Point2 control = em_point(b, cx, cy);
     msdfgen::Point2 to = em_point(b, x, y);
     if (to == b->last && control == b->last)
         return;
+    if (!count_edge(b))
+        return;
     try
     {
-        b->contour->addEdge(msdfgen::EdgeHolder(b->last, control, to));
+        add_edge(b, msdfgen::EdgeHolder(b->last, control, to));
         b->last = to;
     }
     catch (const std::bad_alloc &)
@@ -92,16 +170,18 @@ static void cubic_to(hb_draw_funcs_t *, void *data, hb_draw_state_t *, float c1x
                      float x, float y, void *)
 {
     outline_builder *b = (outline_builder *)data;
-    if (b->failed || !b->contour)
+    if (stopped(b))
         return;
     msdfgen::Point2 c1 = em_point(b, c1x, c1y);
     msdfgen::Point2 c2 = em_point(b, c2x, c2y);
     msdfgen::Point2 to = em_point(b, x, y);
     if (to == b->last && c1 == b->last && c2 == b->last)
         return;
+    if (!count_edge(b))
+        return;
     try
     {
-        b->contour->addEdge(msdfgen::EdgeHolder(b->last, c1, c2, to));
+        add_edge(b, msdfgen::EdgeHolder(b->last, c1, c2, to));
         b->last = to;
     }
     catch (const std::bad_alloc &)
@@ -114,7 +194,14 @@ static void cubic_to(hb_draw_funcs_t *, void *data, hb_draw_state_t *, float c1x
 static void close_path(hb_draw_funcs_t *, void *data, hb_draw_state_t *, void *)
 {
     outline_builder *b = (outline_builder *)data;
-    b->contour = nullptr;
+    if (b->open)
+        close_contour(b);
+}
+
+// The builder's own live budget, which HarfBuzz spends as it draws.
+static int64_t *budget_remaining(hb_draw_funcs_t *, void *data, void *)
+{
+    return &((outline_builder *)data)->budget;
 }
 
 hb_draw_funcs_t *rbttext_create_draw_funcs(void)
@@ -127,6 +214,7 @@ hb_draw_funcs_t *rbttext_create_draw_funcs(void)
     hb_draw_funcs_set_quadratic_to_func(funcs, quadratic_to, nullptr, nullptr);
     hb_draw_funcs_set_cubic_to_func(funcs, cubic_to, nullptr, nullptr);
     hb_draw_funcs_set_close_path_func(funcs, close_path, nullptr, nullptr);
+    hb_draw_funcs_set_get_budget_remaining_func(funcs, budget_remaining, nullptr, nullptr);
     hb_draw_funcs_make_immutable(funcs);
     return funcs;
 }
@@ -134,14 +222,24 @@ hb_draw_funcs_t *rbttext_create_draw_funcs(void)
 // ---- Generation ---------------------------------------------------------------------
 
 RBT_RESULT rbttext_glyph_render(rbttext_face face, uint32_t glyph, double pixels_per_em, double distance_range,
-                             uint8_t *pixels, rbttext_glyph_bounds *out_bounds, RBTTEXT_ERROR *error)
+                             uint32_t max_edges, uint8_t *pixels, rbttext_glyph_bounds *out_bounds,
+                             RBTTEXT_ERROR *error)
 {
     memset(out_bounds, 0, sizeof(*out_bounds));
     msdfgen::Shape shape;
-    outline_builder builder = {&shape, nullptr, msdfgen::Point2(), 1.0 / (double)face->metrics.units_per_em, false};
+    outline_builder builder = {};
+    builder.shape = &shape;
+    builder.scale = 1.0 / (double)face->metrics.units_per_em;
+    builder.max_edges = max_edges;
+    builder.budget = GLYPH_BUDGET;
     hb_font_draw_glyph(face->font, glyph, face->draw, &builder);
+    if (builder.open)
+        close_contour(&builder); // the draw's end, defensively
+    // Out of memory first: it also stopped the count.
     if (builder.failed)
         throw std::bad_alloc();
+    if (builder.refused)
+        return RBT_RESULT_LIMIT; // worded by the caller, who knows the desc
     shape.normalize();
     if (shape.edgeCount() == 0)
         return RBT_RESULT_OK; // nothing to draw: a 0 by 0 image
@@ -230,7 +328,23 @@ static RBT_RESULT check_generate_desc(const RBTTEXT_GLYPH_GENERATE_DESC &d, RBTT
         return rbttext_fail(error, RBT_RESULT_INVALID_ARGUMENT, "desc's distance_range is not finite");
     if (d.distance_range <= 0.0f)
         return rbttext_fail(error, RBT_RESULT_INVALID_ARGUMENT, "desc's distance_range is not above 0");
+    if (d.max_edges == 0)
+        return rbttext_fail(error, RBT_RESULT_INVALID_ARGUMENT, "desc's max_edges is 0");
     return RBT_RESULT_OK;
+}
+
+// One pass over a generate desc's glyph (the size pass, with [pixels]
+// NULL), its refusal for edges worded with the desc's cap. Throws
+// std::bad_alloc.
+static RBT_RESULT render_desc_glyph(const RBTTEXT_GLYPH_GENERATE_DESC &d, uint8_t *pixels, rbttext_glyph_bounds *bounds,
+                                  RBTTEXT_ERROR *error)
+{
+    RBT_RESULT result = rbttext_glyph_render(d.face, d.glyph, (double)d.pixels_per_em, (double)d.distance_range,
+                                             d.max_edges, pixels, bounds, error);
+    if (result == RBT_RESULT_LIMIT)
+        return rbttext_fail(error, RBT_RESULT_LIMIT, "glyph %u's outline is over desc's max_edges of %u edges", d.glyph,
+                           d.max_edges);
+    return result;
 }
 
 // The checks that need the face: an outline face, and a glyph it has.
@@ -496,33 +610,53 @@ static RBT_RESULT check_atlas_desc(const RBTTEXT_ATLAS_DESC *desc, const char *n
                            "%s's page_height is less than pixels_per_em plus distance_range", name);
     if (d.max_pages == 0)
         return rbttext_fail(error, RBT_RESULT_INVALID_ARGUMENT, "%s's max_pages is 0", name);
+    if (d.max_edges == 0)
+        return rbttext_fail(error, RBT_RESULT_INVALID_ARGUMENT, "%s's max_edges is 0", name);
     return RBT_RESULT_OK;
 }
 
-// Generates [glyph] of [face] at the atlas's settings and packs it, unless
-// it is held already. Throws std::bad_alloc.
-static RBT_RESULT add_glyph(rbttext_atlas_t *atlas, rbttext_face face, uint32_t glyph, eq::array<uint8_t> &scratch,
-                          RBTTEXT_ERROR *error)
+// One pass over [glyph] of the layout's face [face_index] at the atlas's
+// settings, its refusal for edges worded with the atlas's cap. Throws
+// std::bad_alloc.
+static RBT_RESULT render_atlas_glyph(const rbttext_atlas_t *atlas, rbttext_face face, uint32_t face_index,
+                                   uint32_t glyph, uint8_t *pixels, rbttext_glyph_bounds *bounds, RBTTEXT_ERROR *error)
+{
+    const RBTTEXT_ATLAS_DESC &s = atlas->settings;
+    RBT_RESULT result = rbttext_glyph_render(face, glyph, (double)s.pixels_per_em, (double)s.distance_range,
+                                             s.max_edges, pixels, bounds, error);
+    if (result == RBT_RESULT_LIMIT)
+        return rbttext_fail(error, RBT_RESULT_LIMIT,
+                           "glyph %u of the layout's face %u is over the atlas's max_edges of %u edges", glyph,
+                           face_index, s.max_edges);
+    return result;
+}
+
+// Generates [glyph] of [face], the layout's face [face_index], at the
+// atlas's settings and packs it, unless it is held already. Throws
+// std::bad_alloc.
+static RBT_RESULT add_glyph(rbttext_atlas_t *atlas, rbttext_face face, uint32_t face_index, uint32_t glyph,
+                          eq::array<uint8_t> &scratch, RBTTEXT_ERROR *error)
 {
     if (find_entry(atlas, face, glyph))
         return RBT_RESULT_OK;
     if (glyph >= face->metrics.glyph_count)
-        return rbttext_fail(error, RBT_RESULT_NOT_FOUND, "glyph %u is past the face's last glyph (%u)", glyph,
+        return rbttext_fail(error, RBT_RESULT_NOT_FOUND,
+                           "glyph %u of the layout's face %u is past the face's last glyph (%u)", glyph, face_index,
                            face->metrics.glyph_count - 1);
-    const double ppem = (double)atlas->settings.pixels_per_em;
-    const double range = (double)atlas->settings.distance_range;
     rbttext_glyph_bounds bounds;
-    if (RBT_RESULT result = rbttext_glyph_render(face, glyph, ppem, range, nullptr, &bounds, error))
+    if (RBT_RESULT result = render_atlas_glyph(atlas, face, face_index, glyph, nullptr, &bounds, error))
         return result;
     // Refused before it is generated, not after.
     if (bounds.width > atlas->settings.page_width || bounds.height > atlas->settings.page_height)
-        return rbttext_fail(error, RBT_RESULT_LIMIT, "glyph %u's image is %ux%u pixels, larger than a %ux%u page", glyph,
-                           bounds.width, bounds.height, atlas->settings.page_width, atlas->settings.page_height);
+        return rbttext_fail(error, RBT_RESULT_LIMIT,
+                           "glyph %u of the layout's face %u has a %ux%u-pixel image, larger than a %ux%u page", glyph,
+                           face_index, bounds.width, bounds.height, atlas->settings.page_width,
+                           atlas->settings.page_height);
     if (scratch.resize((size_t)bounds.width * bounds.height * 4) != EQ_SUCCESS)
         return rbttext_out_of_memory(error, "generating the glyph");
     if (bounds.width && bounds.height)
     {
-        if (RBT_RESULT result = rbttext_glyph_render(face, glyph, ppem, range, scratch.data, &bounds, error))
+        if (RBT_RESULT result = render_atlas_glyph(atlas, face, face_index, glyph, scratch.data, &bounds, error))
             return result;
     }
     const rbttext_atlas_entry *entry = nullptr;
@@ -840,10 +974,8 @@ extern "C"
             return result;
         try
         {
-            const double ppem = (double)desc->pixels_per_em;
-            const double range = (double)desc->distance_range;
             rbttext_glyph_bounds bounds;
-            if (RBT_RESULT result = rbttext_glyph_render(desc->face, desc->glyph, ppem, range, nullptr, &bounds, out_error))
+            if (RBT_RESULT result = render_desc_glyph(*desc, nullptr, &bounds, out_error))
                 return result;
             const uint64_t needed = (uint64_t)bounds.width * bounds.height * 4;
             if (pixels_size != 0 && pixels_size < needed)
@@ -853,8 +985,7 @@ extern "C"
                                    (unsigned long long)needed);
             if (pixels_size != 0 && needed != 0)
             {
-                if (RBT_RESULT result =
-                        rbttext_glyph_render(desc->face, desc->glyph, ppem, range, (uint8_t *)pixels, &bounds, out_error))
+                if (RBT_RESULT result = render_desc_glyph(*desc, (uint8_t *)pixels, &bounds, out_error))
                     return result;
             }
             out_image->width = bounds.width;
@@ -946,9 +1077,10 @@ extern "C"
             return result;
         try
         {
+            // The size pass, before the pixels' size and the held glyph: a
+            // glyph past the desc's cap is refused even if the atlas holds it.
             rbttext_glyph_bounds bounds;
-            if (RBT_RESULT result = rbttext_glyph_render(desc->face, desc->glyph, (double)desc->pixels_per_em,
-                                                      (double)desc->distance_range, nullptr, &bounds, out_error))
+            if (RBT_RESULT result = render_desc_glyph(*desc, nullptr, &bounds, out_error))
                 return result;
             const uint64_t needed = (uint64_t)bounds.width * bounds.height * 4;
             if (pixels_size != needed)
@@ -994,7 +1126,8 @@ extern "C"
             eq::array<uint8_t> scratch;
             for (const RBTTEXT_GLYPH &g : layout->glyphs)
             {
-                if (RBT_RESULT result = add_glyph(atlas, layout->chain->faces[g.face_index], g.glyph, scratch, out_error))
+                if (RBT_RESULT result =
+                        add_glyph(atlas, layout->chain->faces[g.face_index], g.face_index, g.glyph, scratch, out_error))
                     return result;
             }
             return RBT_RESULT_OK;

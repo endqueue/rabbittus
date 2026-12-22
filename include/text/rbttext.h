@@ -87,10 +87,13 @@ extern "C" {
  *   - RBT_RESULT_NOT_FOUND: no such glyph, codepoint, page or collection
  *     index.
  *   - RBT_RESULT_LIMIT: an atlas over its `max_pages`, a glyph larger than
- *     one page, or a font past a cap its face desc sets (`max_data_size`,
- *     `max_faces`, `max_tables`, `max_glyphs`, `max_axes`, `max_points`):
- *     the caller's bound, the claim laid out in the file before it is
- *     compared, so it is told apart from RBT_RESULT_TEXT_NOT_A_FONT.
+ *     one page, a glyph's outline past its generate or atlas desc's
+ *     `max_edges` (counted as it is drawn), or a font past a cap its face
+ *     desc sets (`max_data_size`,
+ *     `max_faces`, `max_tables`, `max_glyphs`, `max_axes`, `max_points`,
+ *     `max_steps`): the caller's bound, compared with what the file lays
+ *     out or what reading it makes, so it is told apart from
+ *     RBT_RESULT_TEXT_NOT_A_FONT.
  *   - RBT_RESULT_CORRUPT_DATA: saved atlas bytes that fail their checksum.
  *   - RBT_RESULT_UNSUPPORTED: saved atlas bytes in a format version this
  *     build doesn't read; a font container or outline kind Rabbittus Text
@@ -119,8 +122,21 @@ extern "C" {
  * Nothing in a desc has a default. A size, a range or a limit left at 0 is
  * refused unless its comment says what 0 means; which OpenType features
  * apply is the caller's to say, kerning and ligatures included. Each face
- * desc's caps are required: a cap of 0 is refused, except `max_axes`, whose
- * 0 means no axes; a cap's type's largest value means no cap.
+ * desc's caps, and the generate and atlas descs' `max_edges`, are required:
+ * a cap of 0 is refused, except `max_axes`, whose 0 means no axes; a cap's
+ * type's largest value means no cap.
+ *
+ * @par Edges
+ * A glyph's edges are what its distance field is generated over, and with
+ * its image's pixels they make its cost. Each line, quadratic or cubic
+ * segment the face's outline draws, its variations applied, is an edge,
+ * but one whose points all equal its start, which is dropped (it has no
+ * direction); and a contour of one or two segments counts 3 a segment,
+ * since the generator splits each in thirds. So the count is the most
+ * edges a glyph is generated over, never fewer, made with no geometry but
+ * that test. A contour with no segment counts nothing. The count is made
+ * as the outline is drawn, and a glyph past its cap is refused there,
+ * before anything is generated.
  */
 
 /* ---- Conventions ----------------------------------------------------- */
@@ -523,17 +539,17 @@ RBT_RESULT rbttext_face_create_lff(const RBTTEXT_LFF_FACE_DESC *desc, rbttext_fa
  *
  * The format is reverse-engineered and its well-known fonts are
  * Autodesk's: a caller reads its users' own files and ships none. Read are
- * "AutoCAD-86 shapes 1.0" files (shape numbers as codepoints, which are
- * Unicode below 128 and the file's own code page above, so the caller
- * names that page's codepoints in `high_codepoints`) and "AutoCAD-86
- * unifont 1.0" (shape numbers are Unicode). Big fonts are refused. Every
- * shape command is read: vectors, pen up and down, scale, push and pop,
- * subshapes, displacements, octant, fractional and bulge arcs, and the
- * vertical-text skip (horizontal text is laid out). One em is the font's
- * "above" height (CAD's text height); a glyph advances by where its pen
- * ends. Arcs become points as LFF's do; a fractional arc's ends need sines,
- * worked out here by series, not by the platform's library, so the result
- * is the same everywhere.
+ * "AutoCAD-86 shapes 1.0" or "1.1" files (shape numbers as codepoints,
+ * which are Unicode below 128 and the file's own code page above, so the
+ * caller names that page's codepoints in `high_codepoints`) and
+ * "AutoCAD-86 unifont 1.0" (shape numbers are Unicode). Big fonts are
+ * refused. Within the desc's caps, every shape command is read: vectors,
+ * pen up and down, scale, push and pop, subshapes, displacements, octant,
+ * fractional and bulge arcs, and the vertical-text skip (horizontal text
+ * is laid out). One em is the font's "above" height (CAD's text height); a
+ * glyph advances by where its pen ends. Arcs become points as LFF's do; a
+ * fractional arc's ends need sines, worked out here by series, not by the
+ * platform's library, so the result is the same everywhere.
  */
 typedef struct RBTTEXT_SHX_FACE_DESC {
 	/** This struct's type, RBT_STRUCT_TYPE_TEXT_SHX_FACE_DESC, and its chain (rbtcore.h, "Struct bases"). */
@@ -542,9 +558,9 @@ typedef struct RBTTEXT_SHX_FACE_DESC {
 	const void *data;
 	/** The size of #data in bytes; not 0. */
 	uint64_t data_size;
-	/** For a shapes 1.0 file: the codepoint shape number 128 + i draws is
-	 * `high_codepoints[i]`; NULL for a file whose shapes stop at 127, or to
-	 * leave those above out. Not read for a unifont. */
+	/** For a shapes 1.0 or 1.1 file: the codepoint shape number 128 + i
+	 * draws is `high_codepoints[i]`; NULL for a file whose shapes stop at
+	 * 127, or to leave those above out. Not read for a unifont. */
 	const uint32_t *high_codepoints;
 	/** How many #high_codepoints there are (at most 65,408); 0 for none. */
 	uint32_t high_codepoint_count;
@@ -555,6 +571,41 @@ typedef struct RBTTEXT_SHX_FACE_DESC {
 	 * ascender is 1 (the above height) and the descender the file's
 	 * "below", both from the file. */
 	float line_gap;
+	/** The most bytes an SHX file may have: not 0; UINT64_MAX for no cap.
+	 * A #data_size above it is RBT_RESULT_LIMIT, nothing read. */
+	uint64_t max_data_size;
+	/** The most glyphs the face may hold from the file (its shapes that
+	 * draw a codepoint: numbered 32 or more, and for a shapes 1.0 or 1.1
+	 * file below 128 or named by #high_codepoints, and whose codepoint is
+	 * one: a surrogate's shape is read past): not 0; UINT32_MAX for no cap.
+	 * The face adds `.notdef`, so its `glyph_count` is at most #max_glyphs
+	 * + 1. Counted over the file's shapes in its order before any shape
+	 * runs: the shape past it is RBT_RESULT_LIMIT, nothing run, unless an
+	 * earlier shape repeats a codepoint (RBT_RESULT_TEXT_NOT_A_FONT). */
+	uint32_t max_glyphs;
+	/** The most points the face may hold: not 0; UINT32_MAX for no cap.
+	 * Every point counts as it is stored: each vector's or displacement's
+	 * end, each polyline's first point, each point an arc becomes, the
+	 * second point of a one-point polyline, and every point a subshape
+	 * draws, each time it is drawn. The point past it is RBT_RESULT_LIMIT.
+	 * Every polyline holds at least 2 points, so polylines are at most half
+	 * of it.
+	 * @warning Points grow exponentially with a file's subshapes, not with
+	 * its size: no cap is for bytes the caller vouches for. */
+	uint32_t max_points;
+	/** The most steps one glyph may take: not 0; UINT32_MAX for no cap, the
+	 * count never compared. A step is each command run, its ending code 0
+	 * and a code 7 included, with each of a subshape's own commands every
+	 * time it is drawn; each displacement of a code 9 list and arc of a
+	 * code 13 list beside the command's own step, the ending 0,0 not; and a
+	 * command code 14 skips, counted as if run (its list's 0,0 not). A
+	 * shape of code 9, 1,000 pairs, 0,0 and code 0 takes 1,002 steps. The
+	 * step past it is RBT_RESULT_LIMIT. A font's creation runs at most
+	 * #max_glyphs times #max_steps steps, each a bounded amount of work but
+	 * for its points (#max_points).
+	 * @warning Steps grow exponentially with a file's subshapes, not with
+	 * its size: no cap is for bytes the caller vouches for. */
+	uint32_t max_steps;
 } RBTTEXT_SHX_FACE_DESC;
 
 /**
@@ -564,13 +615,24 @@ typedef struct RBTTEXT_SHX_FACE_DESC {
  * @param[out] out_face  The new face; NULL on failure.
  * @param[out] out_error Why it failed, when it did. May be NULL.
  *
+ * Each glyph, point or step past the desc's caps ends the call before it is
+ * stored or run, so the face's memory and the call's time are bounded by
+ * the caps whatever the file claims (the time only with `max_steps` below
+ * UINT32_MAX): at most about 32 bytes a point of `max_points` at the call's
+ * peak (the reader's arrays and the face's copy), beside the format's own
+ * bounds (65,536 shapes).
+ *
  * @return RBT_RESULT_OK; RBT_RESULT_INVALID_ARGUMENT for a NULL argument, a
- *         NULL `data`, a `data_size` of 0 or a value a field refuses; a
- *         struct-base code for a wrong `base`; RBT_RESULT_UNSUPPORTED for a
- *         big font; RBT_RESULT_TEXT_NOT_A_FONT for a file that isn't SHX, a
- *         shape cut short or running past its file, a command it doesn't
- *         know, subshapes nested past 8 deep, a stack pushed past 16, or no
- *         shape that draws a codepoint; or RBT_RESULT_OUT_OF_MEMORY.
+ *         NULL `data`, a `data_size` of 0, a value a field refuses, or a
+ *         `max_data_size`, `max_glyphs`, `max_points` or `max_steps` of 0; a
+ *         struct-base code for a wrong `base`; RBT_RESULT_LIMIT for a
+ *         `data_size` over `max_data_size`, or a file past `max_glyphs`,
+ *         `max_points` or `max_steps`; RBT_RESULT_UNSUPPORTED for a big font;
+ *         RBT_RESULT_TEXT_NOT_A_FONT for a file that isn't SHX, a shape cut
+ *         short or running past its file, a command it doesn't know,
+ *         subshapes nested past 8 deep, a stack pushed past 16, two shapes
+ *         drawing one codepoint, or no shape that draws a codepoint; or
+ *         RBT_RESULT_OUT_OF_MEMORY.
  * @see rbttext_face_destroy()
  */
 RBT_RESULT rbttext_face_create_shx(const RBTTEXT_SHX_FACE_DESC *desc, rbttext_face *out_face, RBTTEXT_ERROR *out_error);
@@ -1195,6 +1257,15 @@ typedef struct RBTTEXT_GLYPH_GENERATE_DESC {
 	 * the outline (msdfgen's pxRange): 4 to 8 leaves room for outlines and
 	 * halos. Finite and above 0. */
 	float distance_range;
+	/** The most edges #glyph's outline may have (rbttext.h, "Edges"):
+	 * not 0; UINT32_MAX for no cap. A glyph with more is
+	 * RBT_RESULT_LIMIT, refused while its outline is drawn, before
+	 * anything is generated or written. A glyph's time is about its
+	 * image's pixels times its edges (tens of nanoseconds each on a
+	 * desktop CPU), so the caller chooses it with the image's size.
+	 * rbttext_atlas_insert() applies it too, when it draws the outline to
+	 * find the image's size; it need not be the atlas's. */
+	uint32_t max_edges;
 } RBTTEXT_GLYPH_GENERATE_DESC;
 
 /**
@@ -1254,7 +1325,8 @@ typedef struct RBTTEXT_GLYPH_IMAGE {
  *         pixels a side, a NULL @p pixels with a @p pixels_size above 0,
  *         or a @p pixels_size above 0 but too small; a struct-base code for a
  *         wrong `base`; RBT_RESULT_NOT_FOUND if `glyph` is past the face's
- *         last glyph; or RBT_RESULT_OUT_OF_MEMORY.
+ *         last glyph; RBT_RESULT_LIMIT if the glyph's outline has more than
+ *         `max_edges` edges; or RBT_RESULT_OUT_OF_MEMORY.
  */
 RBT_RESULT rbttext_generate_glyph(const RBTTEXT_GLYPH_GENERATE_DESC *desc, void *pixels, uint64_t pixels_size,
                                RBTTEXT_GLYPH_IMAGE *out_image, RBTTEXT_ERROR *out_error);
@@ -1296,6 +1368,13 @@ typedef struct RBTTEXT_ATLAS_DESC {
 	uint32_t page_height;
 	/** The most pages it may have: not 0; UINT32_MAX for no limit. */
 	uint32_t max_pages;
+	/** The most edges a glyph rbttext_atlas_add_layout() generates may
+	 * have, as RBTTEXT_GLYPH_GENERATE_DESC's `max_edges`: not 0;
+	 * UINT32_MAX for no cap. Not saved by rbttext_atlas_save() and not
+	 * compared by rbttext_atlas_load(), whose desc's value applies to what
+	 * the loaded atlas generates after; a loaded glyph is never drawn
+	 * again, so never checked. */
+	uint32_t max_edges;
 } RBTTEXT_ATLAS_DESC;
 
 /**
@@ -1404,8 +1483,8 @@ typedef struct RBTTEXT_ATLAS_GLYPH {
  *         @p pixels or @p pixels_size that isn't the image's; a struct-base
  *         code for a wrong `base`; RBT_RESULT_NOT_FOUND if `glyph` is past
  *         the face's last glyph; RBT_RESULT_LIMIT if the glyph is larger than
- *         a page, or needs a page past `max_pages`; or
- *         RBT_RESULT_OUT_OF_MEMORY.
+ *         a page, needs a page past `max_pages`, or its outline has more
+ *         than the desc's `max_edges` edges; or RBT_RESULT_OUT_OF_MEMORY.
  */
 RBT_RESULT rbttext_atlas_insert(rbttext_atlas atlas, const RBTTEXT_GLYPH_GENERATE_DESC *desc, const void *pixels,
                              uint64_t pixels_size, RBTTEXT_ATLAS_GLYPH *out_glyph, RBTTEXT_ERROR *out_error);
@@ -1415,7 +1494,8 @@ RBT_RESULT rbttext_atlas_insert(rbttext_atlas atlas, const RBTTEXT_GLYPH_GENERAT
  * hold yet, one after another, on the caller's thread.
  *
  * The simple way to keep an atlas up to date: call it after each build.
- * Glyphs inserted before a failure stay.
+ * Glyphs inserted before a failure stay. A glyph refused stays refused:
+ * each call stops at it.
  *
  * Thread: also reads the layout's chain and its faces; may overlap any
  * other call that only reads them, from any thread.
@@ -1424,9 +1504,12 @@ RBT_RESULT rbttext_atlas_insert(rbttext_atlas atlas, const RBTTEXT_GLYPH_GENERAT
  * @param[in]  layout    A layout built with a chain of outline faces.
  * @param[out] out_error Why it failed, when it did. May be NULL.
  *
- * @return RBT_RESULT_OK; RBT_RESULT_INVALID_ARGUMENT for a NULL argument or a
- *         layout of stroke faces; RBT_RESULT_LIMIT as
- *         rbttext_atlas_insert(); or RBT_RESULT_OUT_OF_MEMORY.
+ * @return RBT_RESULT_OK; RBT_RESULT_INVALID_ARGUMENT for a NULL argument, a
+ *         layout of stroke faces, or a glyph whose image would be over
+ *         16384 pixels a side; RBT_RESULT_NOT_FOUND for a glyph past its
+ *         face's last; RBT_RESULT_LIMIT as rbttext_atlas_insert(), the
+ *         atlas's `max_edges` in place of the desc's; or
+ *         RBT_RESULT_OUT_OF_MEMORY.
  */
 RBT_RESULT rbttext_atlas_add_layout(rbttext_atlas atlas, rbttext_layout layout, RBTTEXT_ERROR *out_error);
 

@@ -2628,6 +2628,7 @@ field RBTTEXT_ATLAS_DESC.distance_range @20 float
 field RBTTEXT_ATLAS_DESC.page_width @24 uint32_t
 field RBTTEXT_ATLAS_DESC.page_height @28 uint32_t
 field RBTTEXT_ATLAS_DESC.max_pages @32 uint32_t
+field RBTTEXT_ATLAS_DESC.max_edges @36 uint32_t
 struct RBTTEXT_ATLAS_GLYPH size=56 align=8
 field RBTTEXT_ATLAS_GLYPH.base @0 RBT_STRUCT_BASE_OUT
 field RBTTEXT_ATLAS_GLYPH.page @16 uint32_t
@@ -2723,6 +2724,7 @@ field RBTTEXT_GLYPH_GENERATE_DESC.face @16 rbttext_face
 field RBTTEXT_GLYPH_GENERATE_DESC.glyph @24 uint32_t
 field RBTTEXT_GLYPH_GENERATE_DESC.pixels_per_em @28 float
 field RBTTEXT_GLYPH_GENERATE_DESC.distance_range @32 float
+field RBTTEXT_GLYPH_GENERATE_DESC.max_edges @36 uint32_t
 struct RBTTEXT_GLYPH_IMAGE size=40 align=8
 field RBTTEXT_GLYPH_IMAGE.base @0 RBT_STRUCT_BASE_OUT
 field RBTTEXT_GLYPH_IMAGE.width @16 uint32_t
@@ -2803,7 +2805,7 @@ field RBTTEXT_SEGMENT.y0 @4 float
 field RBTTEXT_SEGMENT.x1 @8 float
 field RBTTEXT_SEGMENT.y1 @12 float
 field RBTTEXT_SEGMENT.glyph_index @16 uint32_t
-struct RBTTEXT_SHX_FACE_DESC size=56 align=8
+struct RBTTEXT_SHX_FACE_DESC size=80 align=8
 field RBTTEXT_SHX_FACE_DESC.base @0 RBT_STRUCT_BASE
 field RBTTEXT_SHX_FACE_DESC.data @16 const void *
 field RBTTEXT_SHX_FACE_DESC.data_size @24 uint64_t
@@ -2811,6 +2813,10 @@ field RBTTEXT_SHX_FACE_DESC.high_codepoints @32 const uint32_t *
 field RBTTEXT_SHX_FACE_DESC.high_codepoint_count @40 uint32_t
 field RBTTEXT_SHX_FACE_DESC.arc_tolerance @44 float
 field RBTTEXT_SHX_FACE_DESC.line_gap @48 float
+field RBTTEXT_SHX_FACE_DESC.max_data_size @56 uint64_t
+field RBTTEXT_SHX_FACE_DESC.max_glyphs @64 uint32_t
+field RBTTEXT_SHX_FACE_DESC.max_points @68 uint32_t
+field RBTTEXT_SHX_FACE_DESC.max_steps @72 uint32_t
 struct RBTTEXT_STROKE_FACE_DESC size=72 align=8
 field RBTTEXT_STROKE_FACE_DESC.base @0 RBT_STRUCT_BASE
 field RBTTEXT_STROKE_FACE_DESC.glyphs @16 const RBTTEXT_STROKE_GLYPH *

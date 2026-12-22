@@ -1,16 +1,25 @@
 // Rabbittus Text's face creates failing for want of memory (card A99): an
-// outline face (rbttext_face_create(), its bytes borrowed and copied) and
-// an LFF face (rbttext_face_create_lff(), with a reference and an arc) are
-// each made once whole to count the allocations of ours, then again failing
-// their Nth allocation for every N. Each run returns RBT_RESULT_OUT_OF_MEMORY
-// or RBT_RESULT_OK (HarfBuzz may do without an allocation it was refused),
-// and leaves nothing of ours allocated once the face, if any, is destroyed.
-// HarfBuzz answering a failed allocation as RBT_RESULT_TEXT_NOT_A_FONT is
-// listed, not failed (the draft's "Tests"). Then the outline pre-read is
-// shown to allocate nothing: a face refused by its caps after the pre-read
-// makes only the face's and the blob's allocations (and the copy's, with
-// copy_data). tests/rbtarchive_allocfail.h says how each platform's
-// allocations are failed; under a sanitizer the test reports itself skipped.
+// outline face (rbttext_face_create(), its bytes borrowed and copied), an
+// LFF face (rbttext_face_create_lff(), with a reference and an arc) and an
+// SHX face (rbttext_face_create_shx(), the fuzz corpus's shx.bin; card
+// A105) are each made once whole to count the allocations of ours, then
+// again failing their Nth allocation for every N. Each run returns
+// RBT_RESULT_OUT_OF_MEMORY or RBT_RESULT_OK (HarfBuzz may do without an
+// allocation it was refused), and leaves nothing of ours allocated once
+// the face, if any, is destroyed. HarfBuzz answering a failed allocation
+// as RBT_RESULT_TEXT_NOT_A_FONT is listed, not failed (the draft's
+// "Tests"), on every path but SHX's. Then the outline pre-read is shown to
+// allocate nothing: a face refused by its caps after the pre-read makes
+// only the face's and the blob's allocations (and the copy's, with
+// copy_data). Then a glyph's generation refused by its cap on edges (card
+// A106): the edges font's 'e' (5,000 empty contours, then a square of 4
+// edges) at a max_edges of 3, which is RBT_RESULT_LIMIT whole, and failing
+// any allocation of its run is out of memory, OK at 0 by 0 (HarfBuzz
+// drawing nothing without it, listed), or the refusal only where HarfBuzz
+// still drew an outline without it (listed; run_edges() says how that is
+// told); nothing of ours is left. tests/rbtarchive_allocfail.h says how each platform's
+// allocations are failed; under a sanitizer the test reports itself
+// skipped.
 //
 // Run with the tests' data folder (tests/data/rbttext) as its argument.
 //
@@ -57,6 +66,37 @@ static bool read_font(const char *dir)
 // An LFF font with a polyline, an arc and a reference.
 static const char lff_text[] = "# LetterSpacing: 3\n[0041] A\n0,0;4,9;8,0\n2,3;6,3\n\n[004F] O\n0,0;9,0,A1\n\n"
                                "[00C5] A ring\nC0041\n4,10\n";
+
+// An SHX font: the fuzz corpus's shx.bin past its selector byte (vectors, a
+// circle, a subshape, push and pop, scale, arcs, the vertical skip, a
+// displacement list, a fractional arc, shape 128 as U+00E9).
+static const uint8_t shx_font[] = {
+    0x41, 0x75, 0x74, 0x6f, 0x43, 0x41, 0x44, 0x2d, 0x38, 0x36, 0x20, 0x73, 0x68, 0x61, 0x70, 0x65, 0x73, 0x20,
+    0x31, 0x2e, 0x30, 0x0d, 0x0a, 0x1a, 0x00, 0x00, 0xff, 0x00, 0x06, 0x00, 0x00, 0x00, 0x09, 0x00, 0x49, 0x00,
+    0x06, 0x00, 0x4f, 0x00, 0x0f, 0x00, 0x53, 0x00, 0x18, 0x00, 0x43, 0x00, 0x0e, 0x00, 0x80, 0x00, 0x04, 0x00,
+    0x74, 0x65, 0x73, 0x74, 0x00, 0x0a, 0x02, 0x00, 0x00, 0x49, 0x00, 0xa4, 0x02, 0x50, 0x00, 0x4f, 0x00, 0x02,
+    0x08, 0x0a, 0x05, 0x01, 0x0a, 0x05, 0x00, 0x02, 0x08, 0x02, 0xfb, 0x00, 0x53, 0x00, 0x05, 0x07, 0x49, 0x06,
+    0x01, 0x04, 0x02, 0x20, 0x0c, 0x00, 0x04, 0x7f, 0x0e, 0x40, 0x09, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00,
+    0x43, 0x00, 0x02, 0x08, 0x0a, 0x00, 0x01, 0x0b, 0x00, 0x80, 0x00, 0x0a, 0x02, 0x00, 0x45, 0x00, 0x34, 0x00};
+
+// rbttext_tests' edges font (rbttext_test_edges.ttf, written by
+// `rbttext_tests --write-fonts tests/data/rbttext`), and its 'e'.
+static uint8_t edges_font[FONT_CAPACITY];
+static uint64_t edges_font_size;
+#define EDGES_EMPTY_SQUARE 6
+
+static bool read_edges_font(const char *dir)
+{
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/rbttext_test_edges.ttf", dir);
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return false;
+    size_t size = fread(edges_font, 1, sizeof(edges_font), file);
+    fclose(file);
+    edges_font_size = size;
+    return size > 0 && size < sizeof(edges_font);
+}
 
 // A collection's header with two faces, which a max_faces of 1 refuses
 // once the pre-read has read it.
@@ -121,12 +161,142 @@ static RBT_RESULT path_lff(void)
     return result;
 }
 
+static RBT_RESULT path_shx(void)
+{
+    static const uint32_t high[1] = {0xE9};
+    RBTTEXT_SHX_FACE_DESC d;
+    memset(&d, 0, sizeof(d));
+    d.base.type = RBT_STRUCT_TYPE_TEXT_SHX_FACE_DESC;
+    d.data = shx_font;
+    d.data_size = sizeof(shx_font);
+    d.high_codepoints = high;
+    d.high_codepoint_count = 1;
+    d.arc_tolerance = 0.01f;
+    d.line_gap = 0.2f;
+    d.max_data_size = UINT64_MAX;
+    d.max_glyphs = UINT32_MAX;
+    d.max_points = UINT32_MAX;
+    d.max_steps = UINT32_MAX;
+    rbttext_face face = NULL;
+    RBT_RESULT result = rbttext_face_create_shx(&d, &face, NULL);
+    CHECK((result == RBT_RESULT_OK) == (face != NULL));
+    rbttext_face_destroy(face);
+    return result;
+}
+
+// The edges font's 'e' at [max_edges]: its face made, the size pass run,
+// the face destroyed. [*out_image]: the pass's image when OK.
+static RBT_RESULT path_edges(uint32_t max_edges, RBTTEXT_GLYPH_IMAGE *out_image)
+{
+    RBTTEXT_FACE_DESC d = outline_desc(false);
+    d.data = edges_font;
+    d.data_size = edges_font_size;
+    rbttext_face face = NULL;
+    RBT_RESULT result = rbttext_face_create(&d, &face, NULL);
+    CHECK((result == RBT_RESULT_OK) == (face != NULL));
+    memset(out_image, 0, sizeof(*out_image));
+    out_image->base.type = RBT_STRUCT_TYPE_TEXT_GLYPH_IMAGE;
+    if (result != RBT_RESULT_OK)
+        return result;
+    RBTTEXT_GLYPH_GENERATE_DESC gd;
+    memset(&gd, 0, sizeof(gd));
+    gd.base.type = RBT_STRUCT_TYPE_TEXT_GLYPH_GENERATE_DESC;
+    gd.face = face;
+    gd.glyph = EDGES_EMPTY_SQUARE;
+    gd.pixels_per_em = 32.0f;
+    gd.distance_range = 4.0f;
+    gd.max_edges = max_edges;
+    result = rbttext_generate_glyph(&gd, NULL, 0, out_image, NULL);
+    rbttext_face_destroy(face);
+    return result;
+}
+
+// The capped glyph failing each allocation of its run in turn. Out of
+// memory, or OK at 0 by 0 (HarfBuzz drawing nothing without it, listed).
+// RBT_RESULT_LIMIT only where HarfBuzz did without the allocation and
+// still drew an outline, which the same failure with no cap shows by giving
+// an image (placed by other metrics, maybe: without hmtx HarfBuzz places
+// it by its bounds): HarfBuzz's lazy loads of the face's tables, those it
+// lacks among them (gvar, the metrics' variations, vmtx), all before the
+// first draw callback, so the two runs' allocations match to there. A
+// failed allocation of the drawing's own (msdfgen's, in a callback) is out
+// of memory with no cap too, so it is never listed.
+static void run_edges(void)
+{
+    RBTTEXT_GLYPH_IMAGE image;
+    CHECK(path_edges(UINT32_MAX, &image) == RBT_RESULT_OK);
+    CHECK(image.width > 0 && image.height > 0);
+    CHECK(path_edges(3, &image) == RBT_RESULT_LIMIT);
+    alloc_fail_begin(0);
+    RBT_RESULT result = path_edges(3, &image);
+    alloc_fail_counts counts = alloc_fail_end();
+    CHECK(result == RBT_RESULT_LIMIT);
+    CHECK(counts.live == 0);
+    const uint64_t total = counts.made;
+    CHECK(total > 0);
+    uint64_t out_of_memory = 0, empty = 0, without = 0, not_a_font = 0;
+    for (uint64_t n = 1; n <= total; n++)
+    {
+        alloc_fail_begin(n);
+        result = path_edges(3, &image);
+        counts = alloc_fail_end();
+        CHECK(counts.failed);
+        CHECK(counts.live == 0);
+        if (result == RBT_RESULT_OUT_OF_MEMORY)
+        {
+            out_of_memory++;
+            continue;
+        }
+        if (result == RBT_RESULT_OK && image.width == 0 && image.height == 0)
+        {
+            empty++;
+            printf("  listed: the capped glyph, allocation %llu of %llu failed, and HarfBuzz drew nothing\n",
+                   (unsigned long long)n, (unsigned long long)total);
+            continue;
+        }
+        if (result == RBT_RESULT_TEXT_NOT_A_FONT)
+        {
+            not_a_font++;
+            printf("  listed: the capped glyph, allocation %llu of %llu failed, and HarfBuzz answered as no font\n",
+                   (unsigned long long)n, (unsigned long long)total);
+            continue;
+        }
+        if (result == RBT_RESULT_LIMIT)
+        {
+            RBTTEXT_GLYPH_IMAGE loose;
+            alloc_fail_begin(n);
+            RBT_RESULT loose_result = path_edges(UINT32_MAX, &loose);
+            counts = alloc_fail_end();
+            CHECK(counts.live == 0);
+            if (loose_result == RBT_RESULT_OK && loose.width > 0 && loose.height > 0)
+            {
+                without++;
+                printf("  listed: the capped glyph, allocation %llu of %llu failed, and HarfBuzz drew an outline "
+                       "without it\n",
+                       (unsigned long long)n, (unsigned long long)total);
+                continue;
+            }
+        }
+        printf("FAIL the capped glyph: allocation %llu of %llu failed, and the path gave result %d%s\n",
+               (unsigned long long)n, (unsigned long long)total, (int)result,
+               result == RBT_RESULT_OK ? " with an image" : "");
+        failures++;
+    }
+    printf("  the capped glyph: %llu allocations of ours, each failed in turn: %llu out of memory, %llu drawn "
+           "empty, %llu refused with HarfBuzz doing without, %llu no font\n",
+           (unsigned long long)total, (unsigned long long)out_of_memory, (unsigned long long)empty,
+           (unsigned long long)without, (unsigned long long)not_a_font);
+}
+
 // ---- Running them -----------------------------------------------------------------
 
 typedef RBT_RESULT (*path_fn)(void);
 
 // The path once whole, then failing each of its allocations in turn.
-static void run_path(const char *name, path_fn path)
+// [list_not_a_font]: whether RBT_RESULT_TEXT_NOT_A_FONT is listed rather
+// than failed (HarfBuzz's answer to a failed allocation; the outline and
+// LFF paths as card A99 built them). The SHX path takes no such allowance.
+static void run_path(const char *name, path_fn path, bool list_not_a_font)
 {
     // Once outside a region: HarfBuzz makes some of its tables once a
     // process, on first use, and keeps them.
@@ -150,7 +320,7 @@ static void run_path(const char *name, path_fn path)
             out_of_memory++;
         else if (result == RBT_RESULT_OK)
             ok++;
-        else if (result == RBT_RESULT_TEXT_NOT_A_FONT)
+        else if (result == RBT_RESULT_TEXT_NOT_A_FONT && list_not_a_font)
         {
             not_a_font++;
             printf("  listed: %s, allocation %llu of %llu failed, and HarfBuzz answered as no font\n", name,
@@ -211,9 +381,9 @@ int main(int argc, char **argv)
         printf("rbttext_allocfail_tests: skipped, no allocation can be failed in this build (a sanitizer's heap)\n");
         return 0;
     }
-    if (argc != 2 || !read_font(argv[1]))
+    if (argc != 2 || !read_font(argv[1]) || !read_edges_font(argv[1]))
     {
-        printf("FAIL: the tests' data folder wasn't given, or its variable font wasn't read\n");
+        printf("FAIL: the tests' data folder wasn't given, or its variable or edges font wasn't read\n");
         return 1;
     }
     if (!alloc_fail_prepare((const void *)(uintptr_t)&run_path))
@@ -221,10 +391,12 @@ int main(int argc, char **argv)
         printf("FAIL: the test executable's image wasn't found\n");
         return 1;
     }
-    run_path("outline face, borrowed", path_outline_borrowed);
-    run_path("outline face, copied", path_outline_copied);
-    run_path("LFF face", path_lff);
+    run_path("outline face, borrowed", path_outline_borrowed, true);
+    run_path("outline face, copied", path_outline_copied, true);
+    run_path("LFF face", path_lff, true);
+    run_path("SHX face", path_shx, false);
     check_pre_read();
+    run_edges();
     if (failures)
     {
         printf("%d check(s) failed\n", failures);
