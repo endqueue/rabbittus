@@ -65,10 +65,251 @@ bool rbttext_face_lookup(const rbttext_face_t *face, uint32_t codepoint, uint32_
 
 // ---- Outline faces ------------------------------------------------------------
 
-static uint32_t read_u32(const uint8_t *data, uint32_t at)
+static uint32_t read_u32(const uint8_t *data, uint64_t at)
 {
     return ((uint32_t)data[at] << 24) | ((uint32_t)data[at + 1] << 16) | ((uint32_t)data[at + 2] << 8) |
            (uint32_t)data[at + 3];
+}
+
+static uint32_t read_u16(const uint8_t *data, uint64_t at)
+{
+    return ((uint32_t)data[at] << 8) | (uint32_t)data[at + 1];
+}
+
+// HarfBuzz's experimental API reads collections past 64K another way
+// (hb-open-file.hh); the pre-read follows the layout without it.
+#ifdef HB_EXPERIMENTAL_API
+#error "Rabbittus Text's font pre-read follows HarfBuzz's layout with HB_NO_BEYOND_64K"
+#endif
+
+// ---- The pre-read: the caller's caps, before HarfBuzz reads a byte -------------------
+//
+// The file's signature, a collection's header and offset table, the chosen
+// face's table directory and its maxp and fvar, each count and offset checked
+// against the bytes in 64 bits before it is used, big-endian as the format is
+// (OpenType 1.9.1, "Font file"), then compared with the desc's caps. The
+// layout is the one HarfBuzz 14.6.0 reads with HB_NO_BEYOND_64K
+// (hb-open-file.hh): a collection's offsets follow its 12-byte header in both
+// versions (the build checks the macro stays so). Allocates nothing.
+
+// The four signatures read: one font of TrueType or CFF outlines, Apple's
+// 'true', and a collection.
+static const uint32_t SFNT_TRUETYPE = 0x00010000u;
+static const uint32_t SFNT_CFF = 0x4F54544Fu;  // 'OTTO'
+static const uint32_t SFNT_TRUE = 0x74727565u; // 'true'
+static const uint32_t SFNT_COLLECTION = 0x74746366u; // 'ttcf'
+// Two HarfBuzz reads that Rabbittus Text doesn't: Apple's resource fork and
+// Type 1 outlines in an sfnt.
+static const uint32_t SFNT_DFONT = 0x00000100u;
+static const uint32_t SFNT_TYPE1 = 0x74797031u; // 'typ1'
+// HarfBuzz takes an index's low 16 bits as the face and the rest as a named
+// instance (hb-face.cc, hb-font.cc).
+static const uint32_t MAX_COLLECTION_INDEX = 65535;
+// The format's sizes: a collection's header, a table directory's header and
+// record, the bytes of maxp and fvar read.
+static const uint64_t COLLECTION_HEADER_SIZE = 12;
+static const uint64_t DIRECTORY_HEADER_SIZE = 12;
+static const uint64_t TABLE_RECORD_SIZE = 16;
+static const uint32_t MAXP_MIN_SIZE = 6;
+static const uint32_t FVAR_MIN_SIZE = 16;
+static const uint32_t AXIS_RECORD_SIZE = 20;
+// Tags sorted at once on the stack when looking for one listed twice: a
+// directory of more is compared chunk by chunk, so the search allocates
+// nothing and stays under n log n times the chunks.
+static const uint32_t TAG_CHUNK = 2048;
+
+static bool is_one_font(uint32_t signature)
+{
+    return signature == SFNT_TRUETYPE || signature == SFNT_CFF || signature == SFNT_TRUE;
+}
+
+// [tag] as a message writes it: 'abcd' when its bytes are printable ASCII,
+// else 0x%08X, so a message never holds a NUL or invalid UTF-8.
+namespace
+{
+struct tag_text
+{
+    char text[16];
+};
+} // namespace
+
+static tag_text write_tag(uint32_t tag)
+{
+    tag_text out;
+    bool printable = true;
+    for (int shift = 24; shift >= 0; shift -= 8)
+    {
+        const uint32_t c = (tag >> shift) & 0xFF;
+        printable = printable && c >= 0x20 && c <= 0x7E;
+    }
+    if (printable)
+        snprintf(out.text, sizeof(out.text), "'%c%c%c%c'", (char)(tag >> 24), (char)(tag >> 16), (char)(tag >> 8),
+                 (char)tag);
+    else
+        snprintf(out.text, sizeof(out.text), "0x%08X", (unsigned)tag);
+    return out;
+}
+
+// The first tag that [count] records of [record_size] bytes at [records],
+// each starting with its tag, list twice, or false. Each chunk of TAG_CHUNK tags is sorted on the stack and checked
+// within itself, then every later record looked up in it.
+static bool find_repeated_tag(const uint8_t *data, uint64_t records, uint64_t record_size, uint32_t count, uint32_t *out_tag)
+{
+    uint32_t chunk[TAG_CHUNK];
+    for (uint32_t first = 0; first < count; first += TAG_CHUNK)
+    {
+        const uint32_t n = std::min(TAG_CHUNK, count - first);
+        for (uint32_t i = 0; i < n; i++)
+            chunk[i] = read_u32(data, records + (uint64_t)(first + i) * record_size);
+        std::sort(chunk, chunk + n);
+        for (uint32_t i = 1; i < n; i++)
+        {
+            if (chunk[i] == chunk[i - 1])
+            {
+                *out_tag = chunk[i];
+                return true;
+            }
+        }
+        for (uint32_t j = first + n; j < count; j++)
+        {
+            const uint32_t tag = read_u32(data, records + (uint64_t)j * record_size);
+            if (std::binary_search(chunk, chunk + n, tag))
+            {
+                *out_tag = tag;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+// Reads [data]'s structure as far as the caps need and compares it with
+// them (rbttext_face_create()'s order); OK if HarfBuzz may read it.
+static RBT_RESULT pre_read(const uint8_t *data, uint64_t size, const RBTTEXT_FACE_DESC &d, RBTTEXT_ERROR *error)
+{
+    if (size < 4)
+        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT,
+                           "the bytes are not an OpenType or TrueType font, or a collection of them");
+    const uint32_t signature = read_u32(data, 0);
+    if (signature == SFNT_DFONT)
+        return rbttext_fail(error, RBT_RESULT_UNSUPPORTED, "the bytes are a Mac resource-fork font (dfont), which isn't read");
+    if (signature == SFNT_TYPE1)
+        return rbttext_fail(error, RBT_RESULT_UNSUPPORTED, "the font's outlines are Type 1 ('typ1'), which aren't read");
+    const uint32_t face = d.collection_index;
+    uint64_t directory = 0;
+    if (signature == SFNT_COLLECTION)
+    {
+        if (size < COLLECTION_HEADER_SIZE)
+            return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "the collection's header runs past the file");
+        const uint32_t major = read_u16(data, 4);
+        if (major != 1 && major != 2)
+            return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "the collection's major version %u isn't 1 or 2", major);
+        const uint32_t count = read_u32(data, 8);
+        if (count == 0)
+            return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "the collection has no fonts");
+        if (COLLECTION_HEADER_SIZE + 4 * (uint64_t)count > size)
+            return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "the collection's offset table runs past the file");
+        if (count > d.max_faces)
+            return rbttext_fail(error, RBT_RESULT_LIMIT, "the collection holds %u faces, over its max_faces of %u", count,
+                               d.max_faces);
+        if (face >= count)
+            return rbttext_fail(error, RBT_RESULT_NOT_FOUND, "collection_index %u is past the file's last font (%u)",
+                               face, count - 1);
+        directory = read_u32(data, COLLECTION_HEADER_SIZE + 4 * (uint64_t)face);
+        if (directory == 0)
+            return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "face %u's offset is 0", face);
+        if (directory + 4 > size)
+            return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "face %u's table directory runs past the file", face);
+        const uint32_t member = read_u32(data, directory);
+        if (member == SFNT_TYPE1)
+            return rbttext_fail(error, RBT_RESULT_UNSUPPORTED, "the font's outlines are Type 1 ('typ1'), which aren't read");
+        if (!is_one_font(member))
+            return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "face %u's signature %s isn't a font's", face,
+                               write_tag(member).text);
+    }
+    else if (is_one_font(signature))
+    {
+        if (face > 0)
+            return rbttext_fail(error, RBT_RESULT_NOT_FOUND, "collection_index %u is past the file's last font (0)", face);
+    }
+    else
+    {
+        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT,
+                           "the bytes are not an OpenType or TrueType font, or a collection of them");
+    }
+
+    if (directory + DIRECTORY_HEADER_SIZE > size)
+        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "face %u's table directory runs past the file", face);
+    const uint32_t tables = read_u16(data, directory + 4);
+    if (tables == 0)
+        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "face %u's table directory is empty", face);
+    const uint64_t records = directory + DIRECTORY_HEADER_SIZE;
+    if (records + TABLE_RECORD_SIZE * tables > size)
+        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "face %u's table directory runs past the file", face);
+    if (tables > d.max_tables)
+        return rbttext_fail(error, RBT_RESULT_LIMIT, "face %u's table directory lists %u tables, over its max_tables of %u",
+                           face, tables, d.max_tables);
+    uint32_t repeated = 0;
+    if (find_repeated_tag(data, records, TABLE_RECORD_SIZE, tables, &repeated))
+        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "face %u's table directory lists %s twice", face,
+                           write_tag(repeated).text);
+
+    // maxp and fvar, by their records: each inside the file.
+    const uint32_t MAXP = 0x6D617870u, FVAR = 0x66766172u;
+    uint64_t maxp_at = 0, fvar_at = 0;
+    uint32_t maxp_size = 0, fvar_size = 0;
+    bool have_maxp = false, have_fvar = false;
+    for (uint32_t i = 0; i < tables; i++)
+    {
+        const uint64_t record = records + (uint64_t)i * TABLE_RECORD_SIZE;
+        const uint32_t tag = read_u32(data, record);
+        if (tag != MAXP && tag != FVAR)
+            continue;
+        const uint64_t offset = read_u32(data, record + 8);
+        const uint32_t length = read_u32(data, record + 12);
+        if (offset + length > size)
+            return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "face %u's %s runs past the file", face,
+                               write_tag(tag).text);
+        if (tag == MAXP)
+        {
+            have_maxp = true;
+            maxp_at = offset;
+            maxp_size = length;
+        }
+        else
+        {
+            have_fvar = true;
+            fvar_at = offset;
+            fvar_size = length;
+        }
+    }
+    if (!have_maxp)
+        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "the font has no glyphs (no maxp table, or one cut short)");
+    if (maxp_size < MAXP_MIN_SIZE)
+        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "the font has no glyphs (no maxp table, or one cut short)");
+    const uint32_t glyphs = read_u16(data, maxp_at + 4);
+    if (glyphs == 0)
+        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "the font has no glyphs (no maxp table, or one cut short)");
+    if (glyphs > d.max_glyphs)
+        return rbttext_fail(error, RBT_RESULT_LIMIT, "face %u's maxp counts %u glyphs, over its max_glyphs of %u", face,
+                           glyphs, d.max_glyphs);
+    if (!have_fvar)
+        return RBT_RESULT_OK;
+    if (fvar_size < FVAR_MIN_SIZE)
+        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "face %u's fvar is %u bytes, under 16", face, fvar_size);
+    const uint32_t axes = read_u16(data, fvar_at + 8);
+    if (axes > d.max_axes)
+        return rbttext_fail(error, RBT_RESULT_LIMIT, "face %u's fvar counts %u axes, over its max_axes of %u", face, axes,
+                           d.max_axes);
+    // Two axes of one tag: HarfBuzz sets both for a variation of it, each in
+    // its own range, so no range could be checked. An axis array HarfBuzz
+    // wouldn't read (another record size, or past the table) gives no axes.
+    const uint64_t axes_at = read_u16(data, fvar_at + 4);
+    if (read_u16(data, fvar_at + 10) == AXIS_RECORD_SIZE && axes_at + (uint64_t)axes * AXIS_RECORD_SIZE <= fvar_size &&
+        find_repeated_tag(data, fvar_at + axes_at, AXIS_RECORD_SIZE, axes, &repeated))
+        return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "face %u's fvar gives two axes the tag %s", face,
+                           write_tag(repeated).text);
+    return RBT_RESULT_OK;
 }
 
 // [value] font units as em, through double so a binary fraction stays exact.
@@ -541,6 +782,9 @@ extern "C"
         if (d.data_size > 0xFFFFFFFFull)
             return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT,
                                "desc's data_size is over 4 GiB, more than a font's 32-bit offsets address");
+        if (d.collection_index > MAX_COLLECTION_INDEX)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's collection_index %u is over %u",
+                               d.collection_index, MAX_COLLECTION_INDEX);
         if (rbttext_missing(d.variations, d.variation_count))
             return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT,
                                "desc's variations is null with a variation_count of %u", d.variation_count);
@@ -549,6 +793,17 @@ extern "C"
             if (!isfinite(d.variations[i].value))
                 return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "variations[%u]'s value is not finite", i);
         }
+        if (d.max_data_size == 0)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's max_data_size is 0");
+        if (d.max_faces == 0)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's max_faces is 0");
+        if (d.max_tables == 0)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's max_tables is 0");
+        if (d.max_glyphs == 0)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's max_glyphs is 0");
+        if (d.data_size > d.max_data_size)
+            return rbttext_fail(out_error, RBT_RESULT_LIMIT, "desc's data_size %llu is over its max_data_size of %llu",
+                               (unsigned long long)d.data_size, (unsigned long long)d.max_data_size);
 
         rbttext_face_t *face = new_face();
         if (!face)
@@ -564,6 +819,15 @@ extern "C"
             return rbttext_out_of_memory(out_error, "creating the face");
         }
         hb_blob_make_immutable(face->blob);
+        // The caps, over the bytes HarfBuzz will read (its copy, with
+        // copy_data).
+        unsigned int blob_size = 0;
+        const uint8_t *blob_data = (const uint8_t *)hb_blob_get_data(face->blob, &blob_size);
+        if (RBT_RESULT result = pre_read(blob_data, blob_size, d, out_error))
+        {
+            delete_face(face);
+            return result;
+        }
         if (RBT_RESULT result = open_outline(face, d.collection_index, d.variations, d.variation_count, out_error))
         {
             delete_face(face);
@@ -765,6 +1029,15 @@ extern "C"
             return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's arc_tolerance is not above 0");
         if (RBT_RESULT result = check_stroke_metrics(d.metrics, out_error))
             return result;
+        if (d.max_data_size == 0)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's max_data_size is 0");
+        if (d.max_glyphs == 0)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's max_glyphs is 0");
+        if (d.max_points == 0)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc's max_points is 0");
+        if (d.data_size > d.max_data_size)
+            return rbttext_fail(out_error, RBT_RESULT_LIMIT, "desc's data_size %llu is over its max_data_size of %llu",
+                               (unsigned long long)d.data_size, (unsigned long long)d.max_data_size);
         rbttext_stroke_font font;
         if (RBT_RESULT result = rbttext_read_lff(d, font, out_error))
             return result;

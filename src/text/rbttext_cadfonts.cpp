@@ -1,6 +1,7 @@
 #include "rbttext_internal.hpp"
 #include <math.h>
 #include <string.h>
+#include <utility>
 
 // The CAD single-stroke formats (RBTTEXT_TODO.md item 4, card A20): LFF,
 // LibreCAD's text format, and SHX, AutoCAD's compiled shapes. Each reader
@@ -13,10 +14,7 @@
 // arc's ends) uses a series here, not the platform's library; numbers are
 // parsed here, not by strtod, which follows the locale.
 
-// Too much for any font: a file asking for more is refused, not followed.
-static const uint64_t MAX_POINTS = 1u << 22;
-static const uint32_t MAX_STEPS = 1u << 18; // SHX commands a glyph
-static const int MAX_ARC_DEPTH = 16;         // halvings of one arc
+static const int MAX_ARC_DEPTH = 16; // halvings of one arc, a design bound
 
 // ---- Building polylines -----------------------------------------------------------
 
@@ -29,20 +27,35 @@ struct pen_t
     double tolerance;     // in file units
     uint32_t line_start;  // the open polyline's first point, or UINT32_MAX
     RBTTEXT_ERROR *error;
+    uint64_t max_points;  // the font's points, at most
+    // The caller's cap (LFF's max_points, refused as RBT_RESULT_LIMIT naming
+    // the line), or the reader's own constant (SHX's, as no font).
+    bool caller_cap;
+    const uint32_t *line; // the line read, for the caller's cap's message
     RBT_RESULT failed = RBT_RESULT_OK;
 };
 } // namespace
+
+// Whether one more point may be stored; sets the failure if not.
+static bool pen_room(pen_t &pen)
+{
+    if (pen.font->points.count < pen.max_points)
+        return true;
+    if (pen.caller_cap)
+        pen.failed = rbttext_fail(pen.error, RBT_RESULT_LIMIT, "line %u: the font holds more than its max_points of %u points",
+                                 *pen.line, (unsigned)pen.max_points);
+    else
+        pen.failed = rbttext_fail(pen.error, RBT_RESULT_TEXT_NOT_A_FONT, "the font draws more than %u points",
+                                 (unsigned)pen.max_points);
+    return false;
+}
 
 static bool pen_point(pen_t &pen, double x, double y)
 {
     if (pen.failed)
         return false;
-    if (pen.font->points.count >= MAX_POINTS)
-    {
-        pen.failed = rbttext_fail(pen.error, RBT_RESULT_TEXT_NOT_A_FONT, "the font draws more than %u points",
-                                 (unsigned)MAX_POINTS);
+    if (!pen_room(pen))
         return false;
-    }
     RbtVec2 p;
     p.x = (float)(x * pen.to_em);
     p.y = (float)(y * pen.to_em);
@@ -66,6 +79,8 @@ static bool pen_end(pen_t &pen)
     uint32_t count = (uint32_t)pen.font->points.count - pen.line_start;
     if (count == 1)
     {
+        if (!pen_room(pen))
+            return false;
         RbtVec2 dot = pen.font->points[pen.line_start];
         if (pen.font->points.push(dot) != EQ_SUCCESS)
         {
@@ -246,20 +261,97 @@ static bool header_value(const char *line, size_t size, const char *key, double 
 // a float at an ordinary em size, so a font that asks for more is refused.
 static const float RBTTEXT_LFF_MAX_ADVANCE_EMS = 65536.0f;
 
+namespace
+{
+// What a read LFF glyph keeps for the glyphs that refer to it, beside the
+// font's glyphs, one for one.
+struct lff_glyph_t
+{
+    double right;    // its rightmost x, in file units
+    uint32_t points; // its points, every reference's copies included
+};
+
+// The glyphs read so far by codepoint, for a duplicate and a reference's
+// lookup: open addressing over glyph indices + 1 (0 an empty slot), grown by
+// doubling with the glyphs read so it is never more than half full, so
+// memory follows the file's glyphs, never the cap.
+struct lff_index_t
+{
+    eq::array<uint32_t> slots; // a power of two long, or empty
+    uint32_t count = 0;
+};
+} // namespace
+
+static uint32_t lff_home(uint32_t codepoint, size_t slot_count)
+{
+    return (uint32_t)(((uint64_t)codepoint * 0x9E3779B97F4A7C15ull) >> 32) & (uint32_t)(slot_count - 1);
+}
+
+// The glyph of [codepoint] in [font], or UINT32_MAX.
+static uint32_t lff_find(const lff_index_t &index, const rbttext_stroke_font &font, uint32_t codepoint)
+{
+    if (index.count == 0)
+        return UINT32_MAX;
+    const size_t mask = index.slots.count - 1;
+    for (size_t i = lff_home(codepoint, index.slots.count);; i = (i + 1) & mask)
+    {
+        const uint32_t slot = index.slots[i];
+        if (slot == 0)
+            return UINT32_MAX;
+        if (font.glyphs[slot - 1].codepoint == codepoint)
+            return slot - 1;
+    }
+}
+
+static void lff_place(lff_index_t &index, const rbttext_stroke_font &font, uint32_t glyph)
+{
+    const size_t mask = index.slots.count - 1;
+    size_t i = lff_home(font.glyphs[glyph].codepoint, index.slots.count);
+    while (index.slots[i] != 0)
+        i = (i + 1) & mask;
+    index.slots[i] = glyph + 1;
+}
+
+// Adds [font]'s glyph [glyph], not in the index yet; false if out of memory.
+static bool lff_add(lff_index_t &index, const rbttext_stroke_font &font, uint32_t glyph)
+{
+    if (((size_t)index.count + 1) * 2 > index.slots.count)
+    {
+        const size_t grown = index.slots.count ? index.slots.count * 2 : 16;
+        eq::array<uint32_t> old = std::move(index.slots);
+        index.slots = eq::array<uint32_t>();
+        if (index.slots.resize(grown) != EQ_SUCCESS)
+        {
+            index.slots = std::move(old);
+            return false;
+        }
+        for (uint32_t slot : old)
+            if (slot != 0)
+                lff_place(index, font, slot - 1);
+    }
+    lff_place(index, font, glyph);
+    index.count++;
+    return true;
+}
+
 RBT_RESULT rbttext_read_lff(const RBTTEXT_LFF_FACE_DESC &d, rbttext_stroke_font &font, RBTTEXT_ERROR *error)
 {
     const char *text = (const char *)d.data;
     const size_t size = (size_t)d.data_size;
     // The format's own defaults, LibreCAD's, where a header leaves them out.
     double letter_spacing = 3.0, word_spacing = 6.75;
-    pen_t pen{&font, 1.0 / (double)d.units_per_em, (double)d.arc_tolerance * (double)d.units_per_em, UINT32_MAX, error};
+    uint32_t line_number = 0;
+    pen_t pen{&font,       1.0 / (double)d.units_per_em, (double)d.arc_tolerance * (double)d.units_per_em,
+              UINT32_MAX,  error,                        d.max_points,
+              true,        &line_number};
     bool in_glyph = false;
     bool have_space = false;
     RBTTEXT_STROKE_GLYPH glyph = {};
     double right = 0.0; // the open glyph's rightmost x, in file units
     bool any_point = false;
-    uint32_t line_number = 0;
-    eq::array<double> rights; // each glyph's rightmost x, for references
+    uint64_t glyph_first_point = 0; // the open glyph's first point
+    eq::array<lff_glyph_t> read;    // each glyph's, for references
+    lff_index_t index;
 
     auto close_glyph = [&]() -> RBT_RESULT {
         if (!in_glyph)
@@ -272,7 +364,10 @@ RBT_RESULT rbttext_read_lff(const RBTTEXT_LFF_FACE_DESC &d, rbttext_stroke_font 
         glyph.advance = (float)(advance / (double)d.units_per_em);
         if (!(glyph.advance <= RBTTEXT_LFF_MAX_ADVANCE_EMS))
             return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "line %u: a glyph's advance is out of range", line_number);
-        if (font.glyphs.push(glyph) != EQ_SUCCESS || rights.push(any_point ? right : 0.0) != EQ_SUCCESS)
+        const lff_glyph_t kept = {any_point ? right : 0.0, (uint32_t)(font.points.count - glyph_first_point)};
+        if (font.glyphs.push(glyph) != EQ_SUCCESS || read.push(kept) != EQ_SUCCESS)
+            return rbttext_out_of_memory(error, "reading the LFF font");
+        if (!lff_add(index, font, (uint32_t)font.glyphs.count - 1))
             return rbttext_out_of_memory(error, "reading the LFF font");
         return RBT_RESULT_OK;
     };
@@ -326,14 +421,17 @@ RBT_RESULT rbttext_read_lff(const RBTTEXT_LFF_FACE_DESC &d, rbttext_stroke_font 
             if (!rbttext_is_valid_codepoint(codepoint))
                 return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "line %u: 0x%X is not a codepoint", line_number,
                                    codepoint);
-            for (const RBTTEXT_STROKE_GLYPH &g : font.glyphs)
-                if (g.codepoint == codepoint)
-                    return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "line %u: U+%04X is in the font twice",
-                                       line_number, codepoint);
+            if (font.glyphs.count >= d.max_glyphs)
+                return rbttext_fail(error, RBT_RESULT_LIMIT, "line %u: glyph U+%04X is over its max_glyphs of %u",
+                                   line_number, codepoint, d.max_glyphs);
+            if (lff_find(index, font, codepoint) != UINT32_MAX)
+                return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "line %u: U+%04X is in the font twice",
+                                   line_number, codepoint);
             have_space = have_space || codepoint == 0x20;
             glyph = {};
             glyph.codepoint = codepoint;
             glyph.first_polyline = (uint32_t)font.polylines.count;
+            glyph_first_point = font.points.count;
             right = 0.0;
             any_point = false;
             in_glyph = true;
@@ -347,22 +445,20 @@ RBT_RESULT rbttext_read_lff(const RBTTEXT_LFF_FACE_DESC &d, rbttext_stroke_font 
             uint32_t codepoint;
             if (!parse_hex(line, length, &i, &codepoint))
                 return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "line %u: a reference isn't Chhhh", line_number);
-            uint32_t found = UINT32_MAX;
-            for (uint32_t g = 0; g < font.glyphs.count; g++)
-                if (font.glyphs[g].codepoint == codepoint)
-                    found = g;
+            const uint32_t found = lff_find(index, font, codepoint);
             if (found == UINT32_MAX)
                 return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT,
                                    "line %u: U+%04X is referred to before it is read", line_number, codepoint);
+            // Every point the reference copies, counted before any is.
+            if ((uint64_t)font.points.count + read[found].points > d.max_points)
+                return rbttext_fail(error, RBT_RESULT_LIMIT, "line %u: the font holds more than its max_points of %u points",
+                                   line_number, d.max_points);
             // Its polylines, copied: they index points of their own.
             const RBTTEXT_STROKE_GLYPH source = font.glyphs[found];
             for (uint32_t p = 0; p < source.polyline_count; p++)
             {
                 const RBTTEXT_STROKE_POLYLINE from = font.polylines[source.first_polyline + p];
                 RBTTEXT_STROKE_POLYLINE copy = {(uint32_t)font.points.count, from.point_count};
-                if (font.points.count + from.point_count > MAX_POINTS)
-                    return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "the font draws more than %u points",
-                                       (unsigned)MAX_POINTS);
                 for (uint32_t q = 0; q < from.point_count; q++)
                 {
                     RbtVec2 point = font.points[from.first_point + q];
@@ -372,8 +468,8 @@ RBT_RESULT rbttext_read_lff(const RBTTEXT_LFF_FACE_DESC &d, rbttext_stroke_font 
                 if (font.polylines.push(copy) != EQ_SUCCESS)
                     return rbttext_out_of_memory(error, "reading the LFF font");
             }
-            if (source.polyline_count && (!any_point || rights[found] > right))
-                right = rights[found];
+            if (source.polyline_count && (!any_point || read[found].right > right))
+                right = read[found].right;
             any_point = any_point || source.polyline_count;
             continue;
         }
@@ -462,6 +558,12 @@ RBT_RESULT rbttext_read_lff(const RBTTEXT_LFF_FACE_DESC &d, rbttext_stroke_font 
 }
 
 // ---- SHX ---------------------------------------------------------------------------
+
+// Too much for any font: an SHX file asking for more is refused, not
+// followed. The reader's own constants, not caps of the caller's (card A99's
+// SHX follow-up).
+static const uint64_t SHX_MAX_POINTS = 1u << 22;
+static const uint32_t SHX_MAX_STEPS = 1u << 18; // commands a glyph
 
 namespace
 {
@@ -654,9 +756,9 @@ static RBT_RESULT shx_run(const shx_t &shx, uint32_t number, int nesting, turtle
     auto cut = [&]() { return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "shape %u is cut short", number); };
     while (at < end)
     {
-        if (++t.steps > MAX_STEPS)
+        if (++t.steps > SHX_MAX_STEPS)
             return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "shape %u takes more than %u steps", number,
-                               (unsigned)MAX_STEPS);
+                               (unsigned)SHX_MAX_STEPS);
         const uint8_t code = d[at];
         if (code >= 16)
         {
@@ -938,7 +1040,8 @@ RBT_RESULT rbttext_read_shx(const RBTTEXT_SHX_FACE_DESC &d, rbttext_stroke_font 
         return rbttext_fail(error, RBT_RESULT_TEXT_NOT_A_FONT, "the font's above height is 0");
     *out_descender = -(float)below / (float)above;
 
-    pen_t pen{&font, 1.0 / (double)above, (double)d.arc_tolerance * (double)above, UINT32_MAX, error};
+    pen_t pen{&font, 1.0 / (double)above, (double)d.arc_tolerance * (double)above, UINT32_MAX, error, SHX_MAX_POINTS,
+              false, nullptr};
     for (const shape_t &shape : shx.shapes)
     {
         // Controls (and the line feed shape) are subshapes only.

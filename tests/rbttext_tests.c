@@ -140,6 +140,7 @@ typedef struct Bytes
 {
     uint8_t data[16384];
     uint32_t size;
+    bool overflowed; // a write past data was dropped: no test reads such bytes
 } Bytes;
 
 static void put8(Bytes *b, uint32_t v)
@@ -147,6 +148,8 @@ static void put8(Bytes *b, uint32_t v)
     const uint32_t at = b->size++;
     if (at < sizeof(b->data))
         b->data[at] = (uint8_t)v;
+    else
+        b->overflowed = true;
 }
 
 static void put16(Bytes *b, uint32_t v)
@@ -271,7 +274,7 @@ typedef struct Table
     Bytes bytes;
 } Table;
 
-static Table font_tables[12];
+static Table font_tables[16];
 
 static void build_head(Bytes *b, const TestFont *f)
 {
@@ -549,8 +552,10 @@ static void build_gsub(Bytes *b, const TestFont *f)
 }
 
 // Builds [f] into [out] at [out]'s end, its table offsets counted from the
-// start of [out] (so a collection's fonts can follow each other).
-static void build_font(Bytes *out, const TestFont *f)
+// start of [out] (so a collection's fonts can follow each other), with
+// [extra_count] tables of [extra] beside its own, sorted in by tag (a tag
+// may repeat one of the font's, for the directory tests).
+static void build_font_with(Bytes *out, const TestFont *f, const Table *extra, int extra_count)
 {
     int n = 0;
     memset(font_tables, 0, sizeof(font_tables));
@@ -587,6 +592,25 @@ static void build_font(Bytes *out, const TestFont *f)
     font_tables[n].tag = "post";
     build_post(&font_tables[n++].bytes);
     build_glyf_loca_hmtx(&font_tables[glyf].bytes, &font_tables[loca].bytes, &font_tables[hmtx].bytes, f);
+    // The extra tables, each moved down past the tags above it (stable, so
+    // a repeated tag lands after the font's own).
+    const int own = n;
+    for (int e = 0; e < extra_count && n < (int)(sizeof(font_tables) / sizeof(font_tables[0])); e++)
+    {
+        int at = n++;
+        font_tables[at] = extra[e];
+        while (at > 0 && memcmp(font_tables[at - 1].tag, font_tables[at].tag, 4) > 0)
+        {
+            Table swap = font_tables[at - 1];
+            font_tables[at - 1] = font_tables[at];
+            font_tables[at] = swap;
+            if (at - 1 == head)
+                head = at;
+            at--;
+        }
+    }
+    if (n - own < extra_count)
+        out->overflowed = true;
 
     uint32_t start = out->size;
     uint16_t search = 1, selector = 0;
@@ -626,6 +650,11 @@ static void build_font(Bytes *out, const TestFont *f)
         set32(out, record + 12, t->size);
     }
     set32(out, head_at + 8, 0xB1B0AFBAu - table_checksum(out->data + start, out->size - start));
+}
+
+static void build_font(Bytes *out, const TestFont *f)
+{
+    build_font_with(out, f, NULL, 0);
 }
 
 static Bytes font_a;
@@ -668,6 +697,24 @@ static bool write_file(const char *dir, const char *name, const Bytes *b)
 static int sentinel_object;
 #define SENTINEL ((void *)&sentinel_object)
 
+// Every cap of a face desc at its type's largest value, which caps nothing
+// (rbttext.h, "Defaults"): the font is read as it would be with no caps.
+static void loose_caps(RBTTEXT_FACE_DESC *desc)
+{
+    desc->max_data_size = UINT64_MAX;
+    desc->max_faces = UINT32_MAX;
+    desc->max_tables = UINT32_MAX;
+    desc->max_glyphs = UINT32_MAX;
+    desc->max_axes = UINT32_MAX;
+}
+
+static void loose_lff_caps(RBTTEXT_LFF_FACE_DESC *desc)
+{
+    desc->max_data_size = UINT64_MAX;
+    desc->max_glyphs = UINT32_MAX;
+    desc->max_points = UINT32_MAX;
+}
+
 // A face from [bytes], or NULL: the test is then pending or has failed.
 static rbttext_face open_face(const Bytes *bytes, uint32_t index)
 {
@@ -677,6 +724,7 @@ static rbttext_face open_face(const Bytes *bytes, uint32_t index)
     desc.data = bytes->data;
     desc.data_size = bytes->size;
     desc.collection_index = index;
+    loose_caps(&desc);
     rbttext_face face = NULL;
     RBTTEXT_ERROR error;
     RBT_RESULT result = rbttext_face_create(&desc, &face, &error);
@@ -832,6 +880,7 @@ static void test_face_create_arguments(void)
     desc.base.type = RBT_STRUCT_TYPE_TEXT_FACE_DESC;
     desc.data = bytes;
     desc.data_size = sizeof(bytes);
+    loose_caps(&desc);
     rbttext_face face;
     RBTTEXT_ERROR error;
 
@@ -1410,6 +1459,7 @@ static void test_face_not_a_font(void)
     desc.base.type = RBT_STRUCT_TYPE_TEXT_FACE_DESC;
     desc.data = junk;
     desc.data_size = sizeof(junk);
+    loose_caps(&desc);
     rbttext_face face = (rbttext_face)SENTINEL;
     RBTTEXT_ERROR error;
     RBT_RESULT result = rbttext_face_create(&desc, &face, &error);
@@ -1456,6 +1506,7 @@ static void test_face_collection(void)
     desc.data = font_ab_collection.data;
     desc.data_size = font_ab_collection.size;
     desc.collection_index = 2;
+    loose_caps(&desc);
     rbttext_face face = (rbttext_face)SENTINEL;
     RBTTEXT_ERROR error;
     CHECK(rbttext_face_create(&desc, &face, &error) == RBT_RESULT_NOT_FOUND);
@@ -1481,6 +1532,7 @@ static void test_face_copies_data(void)
     desc.data = copy;
     desc.data_size = font_a.size;
     desc.copy_data = true;
+    loose_caps(&desc);
     rbttext_face face = NULL;
     RBTTEXT_ERROR error;
     RBT_RESULT result = rbttext_face_create(&desc, &face, &error);
@@ -3219,6 +3271,7 @@ static rbttext_face lff_face(const char *text, RBT_RESULT *out_result)
     d.units_per_em = 9.0f;
     d.arc_tolerance = 0.01f;
     d.metrics = cad_metrics();
+    loose_lff_caps(&d);
     rbttext_face face = NULL;
     *out_result = rbttext_face_create_lff(&d, &face, NULL);
     if (face)
@@ -3331,6 +3384,7 @@ static void test_lff_face(void)
     d.data_size = strlen(text);
     d.units_per_em = 9.0f;
     d.metrics = cad_metrics();
+    loose_lff_caps(&d);
     rbttext_face refused = NULL;
     CHECK(rbttext_face_create_lff(&d, &refused, NULL) == RBT_RESULT_INVALID_ARGUMENT); // no tolerance
     d.arc_tolerance = 0.01f;
@@ -3565,6 +3619,7 @@ static void test_variable_face(void)
     fd.data = font;
     fd.data_size = size;
     fd.copy_data = true;
+    loose_caps(&fd);
     rbttext_face plain = NULL, bold = NULL, refused = NULL;
     CHECK(rbttext_face_create(&fd, &plain, NULL) == RBT_RESULT_OK);
     const uint32_t wght = 0x77676874u;
@@ -3662,6 +3717,524 @@ static void test_variable_face(void)
 }
 
 
+// ---- Caps on a face (card A99) ---------------------------------------------------------
+
+static uint32_t get16(const Bytes *b, uint32_t at)
+{
+    return ((uint32_t)b->data[at] << 8) | b->data[at + 1];
+}
+
+static uint32_t get32(const Bytes *b, uint32_t at)
+{
+    return (get16(b, at) << 16) | get16(b, at + 2);
+}
+
+// The table record of [tag] in the directory at [directory], or 0.
+static uint32_t find_record(const Bytes *b, uint32_t directory, const char *tag)
+{
+    const uint32_t count = get16(b, directory + 4);
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const uint32_t record = directory + 12 + i * 16;
+        if (memcmp(b->data + record, tag, 4) == 0)
+            return record;
+    }
+    return 0;
+}
+
+static bool load_variable(Bytes *out)
+{
+    size_t size = 0;
+    uint8_t *font = read_data("rbttext_variable_abc.ttf", &size);
+    CHECK(font != NULL);
+    if (!font)
+        return false;
+    CHECK(size <= sizeof(out->data));
+    memset(out, 0, sizeof(*out));
+    if (size <= sizeof(out->data))
+    {
+        memcpy(out->data, font, size);
+        out->size = (uint32_t)size;
+    }
+    free(font);
+    return out->size != 0;
+}
+
+static RBTTEXT_FACE_DESC caps_desc(const Bytes *b)
+{
+    RBTTEXT_FACE_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.base.type = RBT_STRUCT_TYPE_TEXT_FACE_DESC;
+    desc.data = b->data;
+    desc.data_size = b->size;
+    loose_caps(&desc);
+    return desc;
+}
+
+// Creates a face from [desc] and checks it returns [expected]; a refusal
+// leaves out_face NULL and a message holding [needle] (when not NULL).
+static void expect_face(const RBTTEXT_FACE_DESC *desc, RBT_RESULT expected, const char *needle, int line)
+{
+    rbttext_face face = (rbttext_face)SENTINEL;
+    RBTTEXT_ERROR error;
+    RBT_RESULT result = rbttext_face_create(desc, &face, &error);
+    if (result == RBT_RESULT_OK)
+        track_face(face);
+    bool ok = result == expected;
+    if (expected != RBT_RESULT_OK)
+        ok = ok && face == NULL && (!needle || strstr(error.message, needle) != NULL);
+    if (!ok)
+    {
+        printf("FAIL %s (%s:%d): expected %d, got %d \"%s\"\n", current_test, __FILE__, line, (int)expected, (int)result,
+               result == RBT_RESULT_OK ? "" : error.message);
+        failures++;
+    }
+}
+
+#define EXPECT_FACE(desc, expected, needle) expect_face((desc), (expected), (needle), __LINE__)
+
+static RBTTEXT_LFF_FACE_DESC caps_lff_desc(const char *text)
+{
+    RBTTEXT_LFF_FACE_DESC d;
+    memset(&d, 0, sizeof(d));
+    d.base.type = RBT_STRUCT_TYPE_TEXT_LFF_FACE_DESC;
+    d.data = text;
+    d.data_size = strlen(text);
+    d.units_per_em = 9.0f;
+    d.arc_tolerance = 0.01f;
+    d.metrics = cad_metrics();
+    loose_lff_caps(&d);
+    return d;
+}
+
+// As expect_face(), for an LFF desc; on success the face's glyph count.
+static uint32_t expect_lff(const RBTTEXT_LFF_FACE_DESC *desc, RBT_RESULT expected, const char *needle, int line)
+{
+    rbttext_face face = (rbttext_face)SENTINEL;
+    RBTTEXT_ERROR error;
+    RBT_RESULT result = rbttext_face_create_lff(desc, &face, &error);
+    uint32_t glyphs = 0;
+    if (result == RBT_RESULT_OK)
+    {
+        track_face(face);
+        RBTTEXT_FACE_METRICS m;
+        memset(&m, 0, sizeof(m));
+        m.base.type = RBT_STRUCT_TYPE_TEXT_FACE_METRICS;
+        if (rbttext_face_get_metrics(face, &m) == RBT_RESULT_OK)
+            glyphs = m.glyph_count;
+    }
+    bool ok = result == expected;
+    if (expected != RBT_RESULT_OK)
+        ok = ok && face == NULL && (!needle || strstr(error.message, needle) != NULL);
+    if (!ok)
+    {
+        printf("FAIL %s (%s:%d): expected %d, got %d \"%s\"\n", current_test, __FILE__, line, (int)expected, (int)result,
+               result == RBT_RESULT_OK ? "" : error.message);
+        failures++;
+    }
+    return glyphs;
+}
+
+#define EXPECT_LFF(desc, expected, needle) expect_lff((desc), (expected), (needle), __LINE__)
+
+static const char caps_lff_text[] = "[0041] A\n0,0;1,1\n\n[0042] B\nC0041\n";
+
+// Each required cap at 0 is refused, naming the field.
+static void test_caps_zero(void)
+{
+    static const char *const names[4] = {"max_data_size", "max_faces", "max_tables", "max_glyphs"};
+    for (int i = 0; i < 4; i++)
+    {
+        RBTTEXT_FACE_DESC d = caps_desc(&font_a);
+        if (i == 0)
+            d.max_data_size = 0;
+        if (i == 1)
+            d.max_faces = 0;
+        if (i == 2)
+            d.max_tables = 0;
+        if (i == 3)
+            d.max_glyphs = 0;
+        EXPECT_FACE(&d, RBT_RESULT_INVALID_ARGUMENT, names[i]);
+    }
+    static const char *const lff_names[3] = {"max_data_size", "max_glyphs", "max_points"};
+    for (int i = 0; i < 3; i++)
+    {
+        RBTTEXT_LFF_FACE_DESC d = caps_lff_desc(caps_lff_text);
+        if (i == 0)
+            d.max_data_size = 0;
+        if (i == 1)
+            d.max_glyphs = 0;
+        if (i == 2)
+            d.max_points = 0;
+        EXPECT_LFF(&d, RBT_RESULT_INVALID_ARGUMENT, lff_names[i]);
+    }
+}
+
+// Every cap at its type's largest value reads every font as without caps;
+// max_faces 1 reads a file holding one font.
+static void test_caps_none(void)
+{
+    RBTTEXT_FACE_DESC d = caps_desc(&font_a);
+    EXPECT_FACE(&d, RBT_RESULT_OK, NULL);
+    d.max_faces = 1;
+    EXPECT_FACE(&d, RBT_RESULT_OK, NULL);
+    d = caps_desc(&font_b);
+    EXPECT_FACE(&d, RBT_RESULT_OK, NULL);
+    d = caps_desc(&font_ab_collection);
+    EXPECT_FACE(&d, RBT_RESULT_OK, NULL);
+    d.collection_index = 1;
+    EXPECT_FACE(&d, RBT_RESULT_OK, NULL);
+    Bytes variable;
+    if (load_variable(&variable))
+    {
+        d = caps_desc(&variable);
+        EXPECT_FACE(&d, RBT_RESULT_OK, NULL);
+    }
+    RBTTEXT_LFF_FACE_DESC l = caps_lff_desc(caps_lff_text);
+    CHECK(EXPECT_LFF(&l, RBT_RESULT_OK, NULL) == 4);
+}
+
+// max_data_size: one under the bytes' size is refused before anything is
+// read; exactly their size reads.
+static void test_caps_bytes(void)
+{
+    uint8_t junk[256];
+    for (int i = 0; i < 256; i++)
+        junk[i] = (uint8_t)(i * 37 + 11);
+    RBTTEXT_FACE_DESC d = caps_desc(&font_a);
+    d.data = junk;
+    d.data_size = sizeof(junk);
+    d.max_data_size = sizeof(junk) - 1;
+    EXPECT_FACE(&d, RBT_RESULT_LIMIT, "max_data_size");
+    d = caps_desc(&font_a);
+    d.max_data_size = font_a.size;
+    EXPECT_FACE(&d, RBT_RESULT_OK, NULL);
+
+    static const char not_lff[] = "this is not an LFF font\n";
+    RBTTEXT_LFF_FACE_DESC l = caps_lff_desc(not_lff);
+    l.max_data_size = sizeof(not_lff) - 2;
+    EXPECT_LFF(&l, RBT_RESULT_LIMIT, "max_data_size");
+    l = caps_lff_desc(caps_lff_text);
+    l.max_data_size = sizeof(caps_lff_text) - 1;
+    EXPECT_LFF(&l, RBT_RESULT_OK, NULL);
+}
+
+// max_faces against a collection of two, checked before collection_index;
+// collection_index's own range.
+static void test_caps_faces(void)
+{
+    RBTTEXT_FACE_DESC d = caps_desc(&font_ab_collection);
+    d.max_faces = 1;
+    EXPECT_FACE(&d, RBT_RESULT_LIMIT, "max_faces");
+    d.collection_index = 5;
+    EXPECT_FACE(&d, RBT_RESULT_LIMIT, "max_faces");
+    d.collection_index = 1;
+    d.max_faces = 2;
+    EXPECT_FACE(&d, RBT_RESULT_OK, NULL);
+    d.collection_index = 65535;
+    EXPECT_FACE(&d, RBT_RESULT_NOT_FOUND, NULL);
+    d.collection_index = 65536;
+    EXPECT_FACE(&d, RBT_RESULT_INVALID_ARGUMENT, "collection_index");
+}
+
+// max_tables, max_glyphs and max_axes: at the font's count it reads, one
+// under is refused; a count is bounded by the bytes before its cap.
+static void test_caps_counts(void)
+{
+    RBTTEXT_FACE_DESC d = caps_desc(&font_a); // 12 tables, 9 glyphs, no axes
+    d.max_tables = 12;
+    EXPECT_FACE(&d, RBT_RESULT_OK, NULL);
+    d.max_tables = 11;
+    EXPECT_FACE(&d, RBT_RESULT_LIMIT, "max_tables");
+    d = caps_desc(&font_a);
+    d.max_glyphs = 9;
+    EXPECT_FACE(&d, RBT_RESULT_OK, NULL);
+    d.max_glyphs = 8;
+    EXPECT_FACE(&d, RBT_RESULT_LIMIT, "max_glyphs");
+    d = caps_desc(&font_a);
+    d.max_axes = 0;
+    EXPECT_FACE(&d, RBT_RESULT_OK, NULL);
+    d = caps_desc(&font_ab_collection);
+    d.collection_index = 1; // font B: 10 tables, 6 glyphs
+    d.max_tables = 10;
+    d.max_glyphs = 6;
+    EXPECT_FACE(&d, RBT_RESULT_OK, NULL);
+    d.max_glyphs = 5;
+    EXPECT_FACE(&d, RBT_RESULT_LIMIT, "max_glyphs");
+
+    Bytes variable; // 22 tables, 4 glyphs, 2 axes
+    if (load_variable(&variable))
+    {
+        d = caps_desc(&variable);
+        d.max_tables = 22;
+        d.max_glyphs = 4;
+        d.max_axes = 2;
+        EXPECT_FACE(&d, RBT_RESULT_OK, NULL);
+        d.max_tables = 21;
+        EXPECT_FACE(&d, RBT_RESULT_LIMIT, "max_tables");
+        d.max_tables = 22;
+        d.max_glyphs = 3;
+        EXPECT_FACE(&d, RBT_RESULT_LIMIT, "max_glyphs");
+        d.max_glyphs = 4;
+        d.max_axes = 1;
+        EXPECT_FACE(&d, RBT_RESULT_LIMIT, "max_axes");
+        d.max_axes = 0;
+        EXPECT_FACE(&d, RBT_RESULT_LIMIT, "max_axes");
+
+        // Two axes of one tag: no range a variation of it could keep to, so
+        // no font; its second axis given the first's tag in the bytes.
+        d.max_axes = 2;
+        bool found = false;
+        for (size_t i = 0; i < 22 && !found; i++)
+        {
+            const uint8_t *record = variable.data + 12 + i * 16;
+            if (memcmp(record, "fvar", 4) != 0)
+                continue;
+            found = true;
+            uint8_t *fvar = variable.data + (((size_t)record[8] << 24) | ((size_t)record[9] << 16) |
+                                             ((size_t)record[10] << 8) | (size_t)record[11]);
+            uint8_t *axis = fvar + (((size_t)fvar[4] << 8) | (size_t)fvar[5]);
+            uint8_t second[4];
+            memcpy(second, axis + 20, 4);
+            memcpy(axis + 20, axis, 4);
+            EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, "fvar");
+            memcpy(axis + 20, second, 4);
+            EXPECT_FACE(&d, RBT_RESULT_OK, NULL);
+        }
+        CHECK(found);
+    }
+
+    // A claim not laid out in the bytes is no font, whatever the cap.
+    Bytes small;
+    memset(&small, 0, sizeof(small));
+    put_tag(&small, "ttcf");
+    put32(&small, 0x00010000);
+    put32(&small, 70000);
+    d = caps_desc(&small);
+    d.max_faces = 1;
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, NULL);
+    small.size = 0;
+    put32(&small, 0x00010000);
+    put16(&small, 70);
+    put16(&small, 0);
+    put16(&small, 0);
+    put16(&small, 0);
+    d = caps_desc(&small);
+    d.max_tables = 1;
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, NULL);
+}
+
+// A one-table extra for build_font_with().
+static Table extra_table(const char *tag, uint32_t glyph_count)
+{
+    Table t;
+    memset(&t, 0, sizeof(t));
+    t.tag = tag;
+    if (glyph_count)
+    {
+        TestFont f = font_a_spec;
+        f.glyph_count = (uint16_t)glyph_count;
+        build_maxp(&t.bytes, &f);
+    }
+    else
+    {
+        put32(&t.bytes, 0);
+    }
+    return t;
+}
+
+static Table directory_extras[4];
+
+// The bytes the pre-read reads, each refused where it is wrong.
+static void test_caps_directory(void)
+{
+    static Bytes b;
+    RBTTEXT_FACE_DESC d;
+    uint32_t record;
+
+    // maxp running past the end, plainly and wrapping 32 bits.
+    b = font_a;
+    record = find_record(&b, 0, "maxp");
+    CHECK(record != 0);
+    set32(&b, record + 12, b.size - get32(&b, record + 8) + 1);
+    d = caps_desc(&b);
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, "'maxp'");
+    set32(&b, record + 12, 0xFFFFFFFFu - get32(&b, record + 8) + 0x11u);
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, "'maxp'");
+    // A maxp of 5 bytes: the font has no glyphs (guard).
+    b = font_a;
+    set32(&b, record + 12, 5);
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, NULL);
+    // numGlyphs 0 (guard).
+    b = font_a;
+    set16(&b, get32(&b, record + 8) + 4, 0);
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, NULL);
+
+    Bytes variable;
+    if (load_variable(&variable))
+    {
+        b = variable;
+        record = find_record(&b, 0, "fvar");
+        CHECK(record != 0);
+        d = caps_desc(&b);
+        set32(&b, record + 12, b.size - get32(&b, record + 8) + 1);
+        EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, "'fvar'");
+        set32(&b, record + 12, 0xFFFFFFFFu - get32(&b, record + 8) + 0x11u);
+        EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, "'fvar'");
+        set32(&b, record + 12, 15);
+        EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, "under 16");
+    }
+
+    // Two 'maxp' (the second of one glyph) in a font of 16 tables, which
+    // HarfBuzz searches by halves; then a tag that isn't text, twice.
+    directory_extras[0] = extra_table("maxp", 1);
+    directory_extras[1] = extra_table("zzz1", 0);
+    directory_extras[2] = extra_table("zzz2", 0);
+    directory_extras[3] = extra_table("zzz3", 0);
+    memset(&b, 0, sizeof(b));
+    build_font_with(&b, &font_a_spec, directory_extras, 4);
+    CHECK(!b.overflowed && get16(&b, 4) == 16);
+    d = caps_desc(&b);
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, "lists 'maxp' twice");
+    directory_extras[0] = extra_table("\x00\xFF\x41\x41", 0);
+    directory_extras[1] = extra_table("\x00\xFF\x41\x41", 0);
+    memset(&b, 0, sizeof(b));
+    build_font_with(&b, &font_a_spec, directory_extras, 2);
+    CHECK(!b.overflowed);
+    d = caps_desc(&b);
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, "0x00FF4141");
+
+    // Kinds HarfBuzz reads that Rabbittus Text doesn't.
+    b = font_ab_collection;
+    memcpy(b.data + get32(&b, 12), "typ1", 4);
+    d = caps_desc(&b);
+    EXPECT_FACE(&d, RBT_RESULT_UNSUPPORTED, "typ1");
+    b = font_a;
+    memcpy(b.data, "typ1", 4);
+    d = caps_desc(&b);
+    EXPECT_FACE(&d, RBT_RESULT_UNSUPPORTED, "typ1");
+    memset(&b, 0, sizeof(b));
+    put32(&b, 0x00000100);
+    for (int i = 0; i < 12; i++)
+        put8(&b, 0);
+    d = caps_desc(&b);
+    EXPECT_FACE(&d, RBT_RESULT_UNSUPPORTED, "dfont");
+
+    // Guards: each no font today too.
+    b = font_a;
+    b.size = 100; // the directory runs past the end
+    d = caps_desc(&b);
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, NULL);
+    b = font_ab_collection;
+    b.size = 16; // the offset table runs past the end
+    d = caps_desc(&b);
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, NULL);
+    b = font_ab_collection;
+    set32(&b, 12, b.size + 100); // a face past the end
+    d = caps_desc(&b);
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, NULL);
+    set32(&b, 12, 0); // a face at offset 0
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, NULL);
+    b = font_ab_collection;
+    set16(&b, 4, 3); // major version 3
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, NULL);
+    b = font_ab_collection;
+    set32(&b, 8, 0x40000001u); // 4 x numFonts wraps 32 bits
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, NULL);
+    set32(&b, 8, 0); // no fonts
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, NULL);
+    b = font_ab_collection;
+    memcpy(b.data + get32(&b, 12), "ttcf", 4); // a member that is a collection
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, NULL);
+    b = font_a;
+    set16(&b, 4, 0); // no tables
+    d = caps_desc(&b);
+    EXPECT_FACE(&d, RBT_RESULT_TEXT_NOT_A_FONT, NULL);
+}
+
+// LFF text of [count] glyphs from U+0041: the first a line of two points,
+// each after it referring twice to the one before, so glyph i holds
+// 2^(i+1) points and the file 2^(count+1) - 2.
+static char *lff_bomb(uint32_t count)
+{
+    char *text = (char *)track_memory(32 + (size_t)count * 32);
+    if (!text)
+        return NULL;
+    size_t at = (size_t)sprintf(text, "[0041] A\n0,0;1,1\n");
+    for (uint32_t i = 1; i < count; i++)
+        at += (size_t)sprintf(text + at, "\n[%04X] x\nC%04X\nC%04X\n", 0x41 + i, 0x41 + i - 1, 0x41 + i - 1);
+    return text;
+}
+
+// max_points at each place a point is stored, and against references that
+// double; max_glyphs at the "[hhhh]" line.
+static void test_lff_caps(void)
+{
+    // Glyph 11's first reference (line 45) would take 4,094 points to 6,142.
+    char *bomb = lff_bomb(20);
+    if (!bomb)
+        return;
+    RBTTEXT_LFF_FACE_DESC d = caps_lff_desc(bomb);
+    d.max_points = 4096;
+    EXPECT_LFF(&d, RBT_RESULT_LIMIT, "line 45: the font holds more than its max_points of 4096 points");
+    d.max_points = UINT32_MAX;
+    EXPECT_LFF(&d, RBT_RESULT_OK, NULL);
+
+    // A vertex, an arc's halving, a one-point line's second point, a
+    // reference: at the cap it reads, one under it is refused.
+    static const char vertices[] = "[0041] A\n0,0;1,0;2,0\n";
+    static const char arc[] = "[0041] A\n0,0;9,0,A1\n";
+    static const char dot[] = "[0041] A\n0,0\n";
+    static const char reference[] = "[0041] A\n0,0;1,0\n\n[0042] B\nC0041\n";
+    const char *const texts[4] = {vertices, arc, dot, reference};
+    for (int i = 0; i < 4; i++)
+    {
+        d = caps_lff_desc(texts[i]);
+        rbttext_face face = NULL;
+        CHECK(rbttext_face_create_lff(&d, &face, NULL) == RBT_RESULT_OK);
+        if (!face)
+            continue;
+        track_face(face);
+        uint32_t points = 0;
+        for (uint32_t c = 0x41; c <= 0x42; c++)
+        {
+            const RbtVec2 *p;
+            const RBTTEXT_STROKE_POLYLINE *l;
+            uint32_t pc = 0, lc = 0;
+            if (strokes_of(face, c, &p, &pc, &l, &lc))
+                points += pc;
+        }
+        CHECK(points >= 2);
+        d.max_points = points;
+        EXPECT_LFF(&d, RBT_RESULT_OK, NULL);
+        d.max_points = points - 1;
+        EXPECT_LFF(&d, RBT_RESULT_LIMIT, "max_points");
+    }
+
+    // Past 2^22 points under a looser cap: the caller's cap, not a constant.
+    bomb = lff_bomb(22);
+    if (!bomb)
+        return;
+    d = caps_lff_desc(bomb);
+    d.max_points = 5000000;
+    EXPECT_LFF(&d, RBT_RESULT_LIMIT, "max_points of 5000000");
+
+    // Glyphs: no space in the file, so the face adds it and .notdef.
+    static const char three[] = "[0041] A\n0,0;1,0\n\n[0042] B\n0,0;1,0\n\n[0043] C\n0,0;1,0\n";
+    d = caps_lff_desc(three);
+    d.max_glyphs = 3;
+    CHECK(EXPECT_LFF(&d, RBT_RESULT_OK, NULL) == 5);
+    d.max_glyphs = 2;
+    EXPECT_LFF(&d, RBT_RESULT_LIMIT, "line 7: glyph U+0043 is over its max_glyphs of 2");
+    // Past the cap and a duplicate at once: the cap, as the line is read.
+    static const char again[] = "[0041] A\n0,0;1,0\n\n[0042] B\n0,0;1,0\n\n[0041] A\n0,0;1,0\n";
+    d = caps_lff_desc(again);
+    d.max_glyphs = 2;
+    EXPECT_LFF(&d, RBT_RESULT_LIMIT, "max_glyphs");
+    d.max_glyphs = 3;
+    EXPECT_LFF(&d, RBT_RESULT_TEXT_NOT_A_FONT, "twice");
+}
+
 static void run(const char *name, void (*test)(void))
 {
     current_test = name;
@@ -3740,6 +4313,15 @@ int main(int argc, char **argv)
     RUN(test_lff_face);
     RUN(test_shx_face);
     RUN(test_variable_face);
+
+    // Caps on a face.
+    RUN(test_caps_zero);
+    RUN(test_caps_none);
+    RUN(test_caps_bytes);
+    RUN(test_caps_faces);
+    RUN(test_caps_counts);
+    RUN(test_caps_directory);
+    RUN(test_lff_caps);
 
     // The atlas.
     RUN(test_distance_field);

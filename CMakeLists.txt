@@ -518,6 +518,11 @@ add_library(rbttext_harfbuzz STATIC ${harfbuzz_SOURCE_DIR}/src/harfbuzz.cc)
 target_include_directories(rbttext_harfbuzz PUBLIC ${harfbuzz_SOURCE_DIR}/src)
 set_target_properties(rbttext_harfbuzz PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17)
 target_link_libraries(rabbittus PRIVATE rbttext_harfbuzz)
+# Rabbittus Text reads a collection's header and a face's directory itself
+# before HarfBuzz does (card A99, src/text/rbttext.cpp's pre-read), in the
+# layout HarfBuzz reads with HB_NO_BEYOND_64K, which hb-config.hh sets while
+# HB_EXPERIMENTAL_API is off. So it stays off here, checked once every target
+# is configured (below) and in the source.
 
 # msdfgen 1.13 (MIT): the MTSDF generator, its core only - not its ext
 # (FreeType and file loading) and not msdf-atlas-gen (whose packer assumes a
@@ -846,6 +851,13 @@ else ()
     target_compile_options(rbttext_harfbuzz PRIVATE /bigobj)
 endif ()
 
+# HarfBuzz's experimental API changes the collection layout it reads (above).
+get_target_property(rbttext_harfbuzz_definitions rbttext_harfbuzz COMPILE_DEFINITIONS)
+get_directory_property(rbttext_directory_definitions COMPILE_DEFINITIONS)
+if ("${rbttext_harfbuzz_definitions};${rbttext_directory_definitions};${CMAKE_CXX_FLAGS}" MATCHES "HB_EXPERIMENTAL_API")
+    message(FATAL_ERROR "rbttext_harfbuzz is built with HB_EXPERIMENTAL_API, which Rabbittus Text's font pre-read doesn't read")
+endif ()
+
 # Headless tests - no GPU, no window. Run with ctest, or the executable.
 option(RABBITTUS_BUILD_TESTS "Build rabbittus' headless tests" ON)
 if (RABBITTUS_BUILD_TESTS)
@@ -908,6 +920,18 @@ if (RABBITTUS_BUILD_TESTS)
     add_executable(rbttext_tests tests/rbttext_tests.c)
     target_link_libraries(rbttext_tests PRIVATE rabbittus)
     add_test(NAME rbttext_tests COMMAND rbttext_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/rbttext)
+    # Rabbittus Text's face creates failing for want of memory (card A99),
+    # through Rabbittus Archive's injector (tests/rbtarchive_allocfail.h), as
+    # rbtarchive_allocfail_tests is built.
+    add_executable(rbttext_allocfail_tests tests/rbttext_allocfail_tests.c)
+    target_link_libraries(rbttext_allocfail_tests PRIVATE rabbittus)
+    if (APPLE)
+        target_link_libraries(rbttext_allocfail_tests PRIVATE rbtarchive_allocfail_interpose)
+    elseif (CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        target_compile_definitions(rbttext_allocfail_tests PRIVATE _GNU_SOURCE)
+    endif ()
+    add_test(NAME rbttext_allocfail_tests COMMAND rbttext_allocfail_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/rbttext)
+    set_tests_properties(rbttext_allocfail_tests PROPERTIES TIMEOUT 900)
     # The same layout and atlas bits on every platform, against values
     # recorded on macOS.
     add_executable(rbttext_bits_tests tests/rbttext_bits_tests.c)

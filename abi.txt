@@ -2673,7 +2673,7 @@ field RBTTEXT_DIRTY_RECT.width @12 uint32_t
 field RBTTEXT_DIRTY_RECT.height @16 uint32_t
 struct RBTTEXT_ERROR size=256 align=1
 field RBTTEXT_ERROR.message @0 char[256]
-struct RBTTEXT_FACE_DESC size=56 align=8
+struct RBTTEXT_FACE_DESC size=80 align=8
 field RBTTEXT_FACE_DESC.base @0 RBT_STRUCT_BASE
 field RBTTEXT_FACE_DESC.data @16 const void *
 field RBTTEXT_FACE_DESC.data_size @24 uint64_t
@@ -2681,6 +2681,11 @@ field RBTTEXT_FACE_DESC.collection_index @32 uint32_t
 field RBTTEXT_FACE_DESC.copy_data @36 _Bool
 field RBTTEXT_FACE_DESC.variations @40 const struct RBTTEXT_VARIATION *
 field RBTTEXT_FACE_DESC.variation_count @48 uint32_t
+field RBTTEXT_FACE_DESC.max_data_size @56 uint64_t
+field RBTTEXT_FACE_DESC.max_faces @64 uint32_t
+field RBTTEXT_FACE_DESC.max_tables @68 uint32_t
+field RBTTEXT_FACE_DESC.max_glyphs @72 uint32_t
+field RBTTEXT_FACE_DESC.max_axes @76 uint32_t
 struct RBTTEXT_FACE_METRICS size=64 align=8
 field RBTTEXT_FACE_METRICS.base @0 RBT_STRUCT_BASE_OUT
 field RBTTEXT_FACE_METRICS.kind @16 RBTTEXT_FACE_KIND
@@ -2760,13 +2765,16 @@ field RBTTEXT_LAYOUT_INFO.missing_codepoint_count @28 uint32_t
 field RBTTEXT_LAYOUT_INFO.replaced_sequence_count @32 uint32_t
 field RBTTEXT_LAYOUT_INFO.width @36 float
 field RBTTEXT_LAYOUT_INFO.height @40 float
-struct RBTTEXT_LFF_FACE_DESC size=56 align=8
+struct RBTTEXT_LFF_FACE_DESC size=72 align=8
 field RBTTEXT_LFF_FACE_DESC.base @0 RBT_STRUCT_BASE
 field RBTTEXT_LFF_FACE_DESC.data @16 const void *
 field RBTTEXT_LFF_FACE_DESC.data_size @24 uint64_t
 field RBTTEXT_LFF_FACE_DESC.units_per_em @32 float
 field RBTTEXT_LFF_FACE_DESC.arc_tolerance @36 float
 field RBTTEXT_LFF_FACE_DESC.metrics @40 RBTTEXT_STROKE_METRICS
+field RBTTEXT_LFF_FACE_DESC.max_data_size @56 uint64_t
+field RBTTEXT_LFF_FACE_DESC.max_glyphs @64 uint32_t
+field RBTTEXT_LFF_FACE_DESC.max_points @68 uint32_t
 struct RBTTEXT_LINE size=44 align=4
 field RBTTEXT_LINE.first_glyph @0 uint32_t
 field RBTTEXT_LINE.glyph_count @4 uint32_t

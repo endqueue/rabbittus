@@ -242,7 +242,7 @@ typedef enum RBT_RESULT RBT_ENUM_BASE {
 	/* Rabbittus Text (text/rbttext.h) */
 
 	/** Bytes that aren't a font in the format the call reads (OpenType or
-	 * TrueType, or a Hershey font), or one too broken to read. */
+	 * TrueType, or a Hershey, LFF or SHX font), or one too broken to read. */
 	RBT_RESULT_TEXT_NOT_A_FONT = 6001,
 	/** Saved atlas bytes made with other settings, other faces or another
 	 * version of the glyph generator: well formed, but not this atlas. */

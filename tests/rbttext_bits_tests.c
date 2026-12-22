@@ -124,6 +124,11 @@ int main(int argc, char **argv)
     face_desc.base.type = RBT_STRUCT_TYPE_TEXT_FACE_DESC;
     face_desc.data = font_a;
     face_desc.data_size = size_a;
+    face_desc.max_data_size = UINT64_MAX; // no caps: the test's own fonts
+    face_desc.max_faces = UINT32_MAX;
+    face_desc.max_tables = UINT32_MAX;
+    face_desc.max_glyphs = UINT32_MAX;
+    face_desc.max_axes = UINT32_MAX;
     CHECK(rbttext_face_create(&face_desc, &faces[0], NULL) == RBT_RESULT_OK);
     face_desc.data = font_b;
     face_desc.data_size = size_b;
@@ -210,6 +215,9 @@ int main(int argc, char **argv)
         d.arc_tolerance = 0.0013f;
         d.metrics.ascender = 1.0f;
         d.metrics.descender = -0.3f;
+        d.max_data_size = UINT64_MAX; // no caps: the test's own font
+        d.max_glyphs = UINT32_MAX;
+        d.max_points = UINT32_MAX;
         rbttext_face face = NULL;
         CHECK(rbttext_face_create_lff(&d, &face, NULL) == RBT_RESULT_OK);
         const uint32_t cps[1] = {0x41};
@@ -252,6 +260,11 @@ int main(int argc, char **argv)
         fd.data_size = size_v;
         fd.variations = &v;
         fd.variation_count = 1;
+        fd.max_data_size = UINT64_MAX; // no caps: the test's own fonts
+        fd.max_faces = UINT32_MAX;
+        fd.max_tables = UINT32_MAX;
+        fd.max_glyphs = UINT32_MAX;
+        fd.max_axes = UINT32_MAX;
         rbttext_face face = NULL;
         if (font_v)
             CHECK(rbttext_face_create(&fd, &face, NULL) == RBT_RESULT_OK);

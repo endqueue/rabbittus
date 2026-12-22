@@ -515,10 +515,37 @@ repo's `DECISIONS.md` sets it.
   references), a hostile font refused before HarfBuzz reads it. Drafted,
   approved and built before a caller loads fonts from documents; the
   caller's prefilter until then.
-  Draft: `rbttext_face_caps_draft.h`, version 5, drafted, for approval
-  (card A104; the workspace's `prompts/owed_drafts_09_a99_record.md`).
+  Draft: `drafts/built/rbttext_face_caps_draft.h`, version 5 (card A104;
+  the workspace's `prompts/owed_drafts_09_a99_record.md`). **Built on the
+  Fedora desktop 2026-12-21** (the workspace's
+  `prompts/rbttext_face_caps_build_record.md`): the caps on both descs, the
+  pre-read, `rbttext_allocfail_tests`, the fuzz target's caps and selectors,
+  Debug and Release, ASan, a 15-minute fuzz run clean. Not verified yet:
+  the Mac (macOS and iOS, `rabbittus-macos-metal`, its allocation interposer
+  for `rbttext_allocfail_tests`) and Windows (MSVC); rabbittustests' text
+  test on Metal and D3D12.
   **Approved by you 2026-12-17**, version 5 as written (card A104), its
   questions answered as recommended (the record's "For the user").
   SHA-256 with carriage returns removed (card X23):
   `ffc8bebad6c192913d0ca8ea275b8051ab3dd58e76ee3993ac1b4debebb235a6`.
   Every session building it checks this first and stops on a mismatch.
+  Found by its build's fuzz run and decided the same day (2026-12-21, the
+  user): a variable font whose fvar gives two axes one tag is refused at
+  creation (`RBT_RESULT_TEXT_NOT_A_FONT`), since HarfBuzz sets every axis with
+  the tag, each clamped to its own range, and no one range could be checked
+  (`regressions/rbttext_fuzz/variable_axis_tag_twice.bin`).
+- **Caps on an SHX face** (A105, a, decided 2026-12-21 with the user):
+  `max_data_size`, `max_glyphs`, `max_points` and a per-glyph `max_steps`
+  on `RBTTEXT_SHX_FACE_DESC`, required, past one `RBT_RESULT_LIMIT`; the
+  reader's `SHX_MAX_POINTS` and `SHX_MAX_STEPS` bound it until built.
+  Draft: `rbttext_shx_caps_draft.h`, version 4, **approved by you
+  2026-12-22** as written, SHA-256 with carriage returns removed (card X23)
+  `e593b0cf76aa2887c47041b77f636f607b07063df8133ddba3df1dd0137e1694`
+  (card A107; the workspace's `prompts/owed_drafts_13_a105_record.md`).
+- **A cap on a glyph's edges** (A106, a, decided 2026-12-21 with the user):
+  a required `max_edges` in the generate and atlas descs, past it
+  `RBT_RESULT_LIMIT` while the outline is drawn, before msdfgen runs.
+  Draft: `rbttext_glyph_edges_draft.h`, version 5, **approved by you
+  2026-12-22** as written, SHA-256 with carriage returns removed (card X23)
+  `7b794c224b3c542092fcbec6f7d5b97bb4847ca92611491d2c68cd7363839391`
+  (card A108; the workspace's `prompts/owed_drafts_14_a106_record.md`).

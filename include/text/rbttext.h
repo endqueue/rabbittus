@@ -86,11 +86,15 @@ extern "C" {
  *     and a face or chain of the wrong kind.
  *   - RBT_RESULT_NOT_FOUND: no such glyph, codepoint, page or collection
  *     index.
- *   - RBT_RESULT_LIMIT: an atlas over its `max_pages`, or a glyph larger
- *     than one page.
+ *   - RBT_RESULT_LIMIT: an atlas over its `max_pages`, a glyph larger than
+ *     one page, or a font past a cap its face desc sets (`max_data_size`,
+ *     `max_faces`, `max_tables`, `max_glyphs`, `max_axes`, `max_points`):
+ *     the caller's bound, the claim laid out in the file before it is
+ *     compared, so it is told apart from RBT_RESULT_TEXT_NOT_A_FONT.
  *   - RBT_RESULT_CORRUPT_DATA: saved atlas bytes that fail their checksum.
  *   - RBT_RESULT_UNSUPPORTED: saved atlas bytes in a format version this
- *     build doesn't read.
+ *     build doesn't read; a font container or outline kind Rabbittus Text
+ *     doesn't read (dfont, 'typ1'; an SHX big font).
  *   - RBT_RESULT_OUT_OF_MEMORY: an allocation failed; nothing the call
  *     made is left behind.
  *
@@ -114,7 +118,9 @@ extern "C" {
  * @par Defaults
  * Nothing in a desc has a default. A size, a range or a limit left at 0 is
  * refused unless its comment says what 0 means; which OpenType features
- * apply is the caller's to say, kerning and ligatures included.
+ * apply is the caller's to say, kerning and ligatures included. Each face
+ * desc's caps are required: a cap of 0 is refused, except `max_axes`, whose
+ * 0 means no axes; a cap's type's largest value means no cap.
  */
 
 /* ---- Conventions ----------------------------------------------------- */
@@ -177,14 +183,16 @@ typedef struct RBTTEXT_FACE_DESC {
 	/** This struct's type, RBT_STRUCT_TYPE_TEXT_FACE_DESC, and its chain (rbtcore.h, "Struct bases"). */
 	RBT_STRUCT_BASE base;
 	/** The font file's bytes: an OpenType (CFF or TrueType outlines) or
-	 * TrueType font, or a collection of them (TTC/OTC). Never NULL. Unless
+	 * TrueType font, or a collection of them (TTC/OTC), whose first four
+	 * bytes are 0x00010000, 'OTTO', 'true' or 'ttcf'. Never NULL. Unless
 	 * #copy_data is set, they must stay valid and unchanged until the face
 	 * is destroyed. */
 	const void *data;
 	/** The size of #data in bytes. Neither 0 nor over 4 GiB, which a font's
 	 * 32-bit offsets can't address. */
 	uint64_t data_size;
-	/** Which font of a collection; 0 for a file holding one font. */
+	/** Which font of a collection; 0 for a file holding one font. At most
+	 * 65,535. */
 	uint32_t collection_index;
 	/** Copy #data into the face, so the caller's bytes need only last the
 	 * call. */
@@ -199,6 +207,32 @@ typedef struct RBTTEXT_FACE_DESC {
 	const struct RBTTEXT_VARIATION *variations;
 	/** How many #variations there are; 0 for none. */
 	uint32_t variation_count;
+	/** The most bytes a font file may have: not 0; UINT64_MAX for no cap
+	 * beyond #data_size's own 4 GiB. A #data_size above it is
+	 * RBT_RESULT_LIMIT, nothing read. */
+	uint64_t max_data_size;
+	/** The most faces a collection may hold: not 0; UINT32_MAX for no cap.
+	 * A collection (TTC/OTC) whose header counts more is RBT_RESULT_LIMIT;
+	 * a file holding one font counts 1. Checked before #collection_index is
+	 * looked up. */
+	uint32_t max_faces;
+	/** The most tables the chosen face's table directory may list: not 0;
+	 * UINT32_MAX for no cap (the format counts at most 65,535, so any value
+	 * from 65,535 up caps nothing). More is RBT_RESULT_LIMIT. */
+	uint32_t max_tables;
+	/** The most glyphs the chosen face may have: its maxp table's
+	 * numGlyphs, `.notdef` included, the `glyph_count`
+	 * rbttext_face_get_metrics() reports. Not 0; UINT32_MAX for no cap (as
+	 * #max_tables, at most 65,535 by the format). More is RBT_RESULT_LIMIT. */
+	uint32_t max_glyphs;
+	/** The most variation axes the chosen face may have (its fvar table's
+	 * count): at least #variation_count to succeed. 0 takes only a face
+	 * with no axes, a variable font then being RBT_RESULT_LIMIT; UINT32_MAX
+	 * for no cap (as #max_tables). A #variation_count over it never
+	 * succeeds: RBT_RESULT_LIMIT when the font's axes are over it, else
+	 * RBT_RESULT_INVALID_ARGUMENT for the variation naming no axis of the
+	 * font. */
+	uint32_t max_axes;
 } RBTTEXT_FACE_DESC;
 
 /**
@@ -236,12 +270,24 @@ typedef struct RBTTEXT_AXIS {
  * @param[out] out_face  The new face; NULL on failure.
  * @param[out] out_error Why it failed, when it did. May be NULL.
  *
+ * Before HarfBuzz reads a byte, Rabbittus Text reads the file's signature,
+ * a collection's header, the chosen face's table directory and its maxp
+ * and fvar tables, each count and offset checked against `data_size`, and
+ * compares them with the desc's caps: a face within them is read as
+ * without them.
+ *
  * @return RBT_RESULT_OK; RBT_RESULT_INVALID_ARGUMENT for a NULL argument, a
- *         NULL `data`, or a `data_size` of 0 or over 4 GiB; a struct-base
- *         code for a wrong `base`; RBT_RESULT_TEXT_NOT_A_FONT if the bytes
- *         aren't a font Rabbittus Text reads; RBT_RESULT_NOT_FOUND if
- *         `collection_index` is past the last font in the file (any index
- *         but 0 for a file holding one font); or RBT_RESULT_OUT_OF_MEMORY.
+ *         NULL `data`, a `data_size` of 0 or over 4 GiB, a
+ *         `collection_index` over 65,535, a bad `variations`, or a
+ *         `max_data_size`, `max_faces`, `max_tables` or `max_glyphs` of 0;
+ *         a struct-base code for a wrong `base`; RBT_RESULT_LIMIT for a
+ *         `data_size` over `max_data_size`, or a file past `max_faces`,
+ *         `max_tables`, `max_glyphs` or `max_axes`; RBT_RESULT_UNSUPPORTED
+ *         for a dfont or a 'typ1' font; RBT_RESULT_TEXT_NOT_A_FONT if the
+ *         bytes aren't a font Rabbittus Text reads, a count, offset or
+ *         table runs past them, or two of its axes have one tag; RBT_RESULT_NOT_FOUND if `collection_index`
+ *         is past the last font in the file (any index but 0 for a file
+ *         holding one font); or RBT_RESULT_OUT_OF_MEMORY.
  *
  * @see rbttext_face_destroy()
  */
@@ -428,6 +474,24 @@ typedef struct RBTTEXT_LFF_FACE_DESC {
 	float arc_tolerance;
 	/** The face's vertical metrics, in em units. */
 	RBTTEXT_STROKE_METRICS metrics;
+	/** The most bytes an LFF file may have: not 0; UINT64_MAX for no cap.
+	 * A #data_size above it is RBT_RESULT_LIMIT, nothing read. */
+	uint64_t max_data_size;
+	/** The most glyphs the file may hold (its "[hhhh]" lines): not 0;
+	 * UINT32_MAX for no cap. The face adds `.notdef`, and a space when the
+	 * file has none, so its `glyph_count` is at most #max_glyphs + 2. The
+	 * glyph past it is RBT_RESULT_LIMIT, refused at its "[hhhh]" line. */
+	uint32_t max_glyphs;
+	/** The most points the face may hold: not 0; UINT32_MAX for no cap.
+	 * Every point counts as it would be stored: each vertex, each point an
+	 * arc becomes, the second point of a one-point polyline, and each point
+	 * a "Chhhh" reference copies, the referenced glyph's whole count added
+	 * before any is copied. The point past it is RBT_RESULT_LIMIT. Every
+	 * polyline holds at least 2 points, so polylines are at most half of
+	 * it.
+	 * @warning Points grow exponentially with a file's references, not with
+	 * its size: no cap is for bytes the caller vouches for. */
+	uint32_t max_points;
 } RBTTEXT_LFF_FACE_DESC;
 
 /**
@@ -437,11 +501,18 @@ typedef struct RBTTEXT_LFF_FACE_DESC {
  * @param[out] out_face  The new face; NULL on failure.
  * @param[out] out_error Why it failed, when it did. May be NULL.
  *
+ * Each glyph or point past the desc's caps ends the call before it is
+ * stored, so the face's memory is bounded by the caps whatever the file
+ * claims.
+ *
  * @return RBT_RESULT_OK; RBT_RESULT_INVALID_ARGUMENT for a NULL argument, a
- *         NULL `data`, a `data_size` of 0 or a value a field refuses; a
- *         struct-base code for a wrong `base`; RBT_RESULT_TEXT_NOT_A_FONT
- *         for a line that isn't LFF, a glyph twice, a reference to a glyph
- *         not read yet, or a file with no glyph; or RBT_RESULT_OUT_OF_MEMORY.
+ *         NULL `data`, a `data_size` of 0, a value a field refuses, or a
+ *         `max_data_size`, `max_glyphs` or `max_points` of 0; a struct-base
+ *         code for a wrong `base`; RBT_RESULT_LIMIT for a `data_size` over
+ *         `max_data_size`, or a file past `max_glyphs` or `max_points`;
+ *         RBT_RESULT_TEXT_NOT_A_FONT for a line that isn't LFF, a glyph
+ *         twice, a reference to a glyph not read yet, or a file with no
+ *         glyph; or RBT_RESULT_OUT_OF_MEMORY.
  * @see rbttext_face_destroy()
  */
 RBT_RESULT rbttext_face_create_lff(const RBTTEXT_LFF_FACE_DESC *desc, rbttext_face *out_face, RBTTEXT_ERROR *out_error);

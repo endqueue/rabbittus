@@ -14,7 +14,21 @@
 //      opens is laid out, and its strokes taken, as Hershey's.
 //   5: a font file opened again with every variation axis it has at its
 //      most, then laid out.
+// Selectors 0 to 5 set every cap of a face desc loosely (each type's
+// largest; LFF's max_points 1 << 22, never no cap, which a file of
+// references would take to tens of GB), so every input reads as it did
+// before the caps. From 6, each sets one cap tightly, the rest loose, under
+// its seed's count (a copy of one of the inputs above):
+//   6: a font file at max_faces 1 (seed: the collection);
+//   7: at max_tables 11 (font A, 12 tables); 8: at max_glyphs 8 (font A, 9
+//      glyphs); 9: at max_axes 1 (the variable font, 2 axes);
+//   10: an LFF font at max_points 8; 11: at max_glyphs 2 (3 glyphs);
+//   12: a font file's collection_index 1, loose caps (the collection).
 // Beyond not crashing, it checks:
+// - no create is refused as an invalid argument, so a cap left unset
+//   can't pass silently;
+// - a face read under tight caps is within them, and reads alike under
+//   loose ones;
 // - a failed create or load leaves no object and a terminated message;
 // - a layout's glyphs, lines and runs index each other and the text;
 // - a stroke layout's segment count is what get_strokes() fills;
@@ -24,6 +38,7 @@
 
 #include "text/rbttext.h"
 
+#include <algorithm>
 #include <string.h>
 #include <vector>
 
@@ -41,6 +56,81 @@ constexpr uint32_t MAX_PAGES = 16;
 bool message_is_terminated(const RBTTEXT_ERROR &error)
 {
     return memchr(error.message, '\0', sizeof(error.message)) != nullptr;
+}
+
+// An outline face's caps, and which font of a collection.
+struct outline_caps
+{
+    uint64_t max_data_size;
+    uint32_t max_faces;
+    uint32_t max_tables;
+    uint32_t max_glyphs;
+    uint32_t max_axes;
+    uint32_t collection_index;
+};
+
+constexpr outline_caps LOOSE = {UINT64_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX, 0};
+
+struct lff_caps
+{
+    uint64_t max_data_size;
+    uint32_t max_glyphs;
+    uint32_t max_points;
+};
+
+constexpr lff_caps LOOSE_LFF = {UINT64_MAX, UINT32_MAX, 1u << 22};
+
+RBTTEXT_FACE_DESC face_desc(const uint8_t *data, size_t size, const outline_caps &caps)
+{
+    RBTTEXT_FACE_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.base.type = RBT_STRUCT_TYPE_TEXT_FACE_DESC;
+    desc.data = data;
+    desc.data_size = size;
+    desc.collection_index = caps.collection_index;
+    desc.max_data_size = caps.max_data_size;
+    desc.max_faces = caps.max_faces;
+    desc.max_tables = caps.max_tables;
+    desc.max_glyphs = caps.max_glyphs;
+    desc.max_axes = caps.max_axes;
+    return desc;
+}
+
+bool is_loose(const outline_caps &caps)
+{
+    return caps.max_data_size == LOOSE.max_data_size && caps.max_faces == LOOSE.max_faces &&
+           caps.max_tables == LOOSE.max_tables && caps.max_glyphs == LOOSE.max_glyphs && caps.max_axes == LOOSE.max_axes;
+}
+
+RBTTEXT_FACE_METRICS metrics_of(rbttext_face face)
+{
+    RBTTEXT_FACE_METRICS metrics;
+    memset(&metrics, 0, sizeof(metrics));
+    metrics.base.type = RBT_STRUCT_TYPE_TEXT_FACE_METRICS;
+    RBTFUZZ_CHECK(rbttext_face_get_metrics(face, &metrics) == RBT_RESULT_OK);
+    return metrics;
+}
+
+// A face read under [caps]: within them, and, if they are tight, read
+// alike under loose ones (same metrics and axes).
+void check_outline_caps(rbttext_face face, const uint8_t *data, size_t size, const outline_caps &caps)
+{
+    const RBTTEXT_FACE_METRICS metrics = metrics_of(face);
+    RBTFUZZ_CHECK(metrics.glyph_count <= caps.max_glyphs);
+    RBTFUZZ_CHECK(rbttext_face_get_axis_count(face) <= caps.max_axes);
+    if (is_loose(caps))
+        return;
+    outline_caps loose = LOOSE;
+    loose.collection_index = caps.collection_index;
+    RBTTEXT_FACE_DESC desc = face_desc(data, size, loose);
+    rbttext_face again = nullptr;
+    RBTFUZZ_CHECK(rbttext_face_create(&desc, &again, nullptr) == RBT_RESULT_OK);
+    if (!again)
+        return;
+    const RBTTEXT_FACE_METRICS other = metrics_of(again);
+    RBTFUZZ_CHECK(memcmp(&metrics, &other, sizeof(metrics)) == 0);
+    RBTFUZZ_CHECK(rbttext_face_get_axis_count(again) == rbttext_face_get_axis_count(face));
+    rbttext_face_destroy(again);
 }
 
 RBTTEXT_ATLAS_DESC atlas_settings(float pixels_per_em, float distance_range)
@@ -127,27 +217,22 @@ rbttext_layout lay_out(rbttext_face face, rbttext_chain *out_chain)
     return layout;
 }
 
-void fuzz_font(const uint8_t *data, size_t size)
+void fuzz_font(const uint8_t *data, size_t size, const outline_caps &caps)
 {
-    RBTTEXT_FACE_DESC desc;
-    memset(&desc, 0, sizeof(desc));
-    desc.base.type = RBT_STRUCT_TYPE_TEXT_FACE_DESC;
-    desc.data = data;
-    desc.data_size = size;
+    RBTTEXT_FACE_DESC desc = face_desc(data, size, caps);
     rbttext_face face = (rbttext_face)&desc; // must be overwritten
     RBTTEXT_ERROR error;
     RBT_RESULT result = rbttext_face_create(&desc, &face, &error);
+    RBTFUZZ_CHECK(result != RBT_RESULT_INVALID_ARGUMENT);
     RBTFUZZ_CHECK(message_is_terminated(error));
     if (result != RBT_RESULT_OK)
     {
         RBTFUZZ_CHECK(face == nullptr);
         return;
     }
-    RBTTEXT_FACE_METRICS metrics;
-    memset(&metrics, 0, sizeof(metrics));
-    metrics.base.type = RBT_STRUCT_TYPE_TEXT_FACE_METRICS;
-    RBTFUZZ_CHECK(rbttext_face_get_metrics(face, &metrics) == RBT_RESULT_OK);
+    const RBTTEXT_FACE_METRICS metrics = metrics_of(face);
     RBTFUZZ_CHECK(metrics.glyph_count > 0);
+    check_outline_caps(face, data, size, caps);
 
     rbttext_chain chain = nullptr;
     rbttext_layout layout = lay_out(face, &chain);
@@ -262,7 +347,7 @@ void lay_out_strokes(rbttext_face face)
     rbttext_face_destroy(face);
 }
 
-void fuzz_lff(const uint8_t *data, size_t size)
+void fuzz_lff(const uint8_t *data, size_t size, const lff_caps &caps)
 {
     RBTTEXT_LFF_FACE_DESC desc;
     memset(&desc, 0, sizeof(desc));
@@ -273,14 +358,45 @@ void fuzz_lff(const uint8_t *data, size_t size)
     desc.arc_tolerance = 0.01f;
     desc.metrics.ascender = 1.0f;
     desc.metrics.descender = -0.25f;
+    desc.max_data_size = caps.max_data_size;
+    desc.max_glyphs = caps.max_glyphs;
+    desc.max_points = caps.max_points;
     rbttext_face face = (rbttext_face)&desc; // must be overwritten
     RBTTEXT_ERROR error;
     RBT_RESULT result = rbttext_face_create_lff(&desc, &face, &error);
+    RBTFUZZ_CHECK(result != RBT_RESULT_INVALID_ARGUMENT);
     RBTFUZZ_CHECK(message_is_terminated(error));
     if (result != RBT_RESULT_OK)
     {
         RBTFUZZ_CHECK(face == nullptr);
         return;
+    }
+    // Within its caps: the file's glyphs, .notdef and perhaps a space; its
+    // points, each glyph's strokes summed.
+    const RBTTEXT_FACE_METRICS metrics = metrics_of(face);
+    RBTFUZZ_CHECK((uint64_t)metrics.glyph_count <= (uint64_t)caps.max_glyphs + 2);
+    uint64_t points = 0;
+    for (uint32_t g = 0; g < metrics.glyph_count; g++)
+    {
+        const RbtVec2 *p = nullptr;
+        const RBTTEXT_STROKE_POLYLINE *l = nullptr;
+        uint32_t point_count = 0, polyline_count = 0;
+        if (rbttext_face_get_glyph_strokes(face, g, &p, &point_count, &l, &polyline_count) == RBT_RESULT_OK)
+            points += point_count;
+    }
+    RBTFUZZ_CHECK(points <= caps.max_points);
+    if (caps.max_glyphs != LOOSE_LFF.max_glyphs || caps.max_points != LOOSE_LFF.max_points)
+    {
+        desc.max_glyphs = LOOSE_LFF.max_glyphs;
+        desc.max_points = LOOSE_LFF.max_points;
+        rbttext_face again = nullptr;
+        RBTFUZZ_CHECK(rbttext_face_create_lff(&desc, &again, nullptr) == RBT_RESULT_OK);
+        if (again)
+        {
+            const RBTTEXT_FACE_METRICS other = metrics_of(again);
+            RBTFUZZ_CHECK(memcmp(&metrics, &other, sizeof(metrics)) == 0);
+            rbttext_face_destroy(again);
+        }
     }
     lay_out_strokes(face);
 }
@@ -310,25 +426,30 @@ void fuzz_shx(const uint8_t *data, size_t size)
 
 void fuzz_variable(const uint8_t *data, size_t size)
 {
-    RBTTEXT_FACE_DESC desc;
-    memset(&desc, 0, sizeof(desc));
-    desc.base.type = RBT_STRUCT_TYPE_TEXT_FACE_DESC;
-    desc.data = data;
-    desc.data_size = size;
+    RBTTEXT_FACE_DESC desc = face_desc(data, size, LOOSE);
     rbttext_face face = nullptr;
-    if (rbttext_face_create(&desc, &face, nullptr) != RBT_RESULT_OK)
+    RBT_RESULT result = rbttext_face_create(&desc, &face, nullptr);
+    RBTFUZZ_CHECK(result != RBT_RESULT_INVALID_ARGUMENT);
+    if (result != RBT_RESULT_OK)
         return;
     const uint32_t count = rbttext_face_get_axis_count(face);
+    // No two axes of a face have one tag: such a font is refused.
+    std::vector<uint32_t> tags;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        RBTTEXT_AXIS axis;
+        RBTFUZZ_CHECK(rbttext_face_get_axis(face, i, &axis) == RBT_RESULT_OK);
+        tags.push_back(axis.tag);
+    }
+    std::sort(tags.begin(), tags.end());
+    RBTFUZZ_CHECK(std::adjacent_find(tags.begin(), tags.end()) == tags.end());
     std::vector<RBTTEXT_VARIATION> variations;
     for (uint32_t i = 0; i < count && i < 64; i++)
     {
         RBTTEXT_AXIS axis;
         RBTFUZZ_CHECK(rbttext_face_get_axis(face, i, &axis) == RBT_RESULT_OK);
         RBTFUZZ_CHECK(!(axis.min_value > axis.max_value));
-        bool seen = false;
-        for (const RBTTEXT_VARIATION &v : variations)
-            seen = seen || v.tag == axis.tag;
-        if (!seen && axis.max_value == axis.max_value)
+        if (axis.max_value == axis.max_value)
             variations.push_back({axis.tag, axis.max_value});
     }
     rbttext_face_destroy(face);
@@ -338,7 +459,9 @@ void fuzz_variable(const uint8_t *data, size_t size)
     desc.variation_count = (uint32_t)variations.size();
     face = nullptr;
     RBTTEXT_ERROR error;
-    if (rbttext_face_create(&desc, &face, &error) != RBT_RESULT_OK)
+    result = rbttext_face_create(&desc, &face, &error);
+    RBTFUZZ_CHECK(result != RBT_RESULT_INVALID_ARGUMENT);
+    if (result != RBT_RESULT_OK)
     {
         RBTFUZZ_CHECK(face == nullptr);
         RBTFUZZ_CHECK(message_is_terminated(error));
@@ -359,13 +482,11 @@ void fuzz_atlas(const uint8_t *data, size_t size)
                                ((uint32_t)data[3] << 24);
     if (font_size == 0 || font_size > size - 4)
         return;
-    RBTTEXT_FACE_DESC face_desc;
-    memset(&face_desc, 0, sizeof(face_desc));
-    face_desc.base.type = RBT_STRUCT_TYPE_TEXT_FACE_DESC;
-    face_desc.data = data + 4;
-    face_desc.data_size = font_size;
+    RBTTEXT_FACE_DESC desc = face_desc(data + 4, font_size, LOOSE);
     rbttext_face face = nullptr;
-    if (rbttext_face_create(&face_desc, &face, nullptr) != RBT_RESULT_OK)
+    RBT_RESULT created = rbttext_face_create(&desc, &face, nullptr);
+    RBTFUZZ_CHECK(created != RBT_RESULT_INVALID_ARGUMENT);
+    if (created != RBT_RESULT_OK)
         return;
     const size_t atlas_size = size - 4 - font_size;
     if (atlas_size > 0)
@@ -404,10 +525,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
 {
     if (size < 2)
         return 0;
+    outline_caps caps = LOOSE;
+    lff_caps tight_lff = LOOSE_LFF;
     switch (data[0])
     {
     case 0:
-        fuzz_font(data + 1, size - 1);
+        fuzz_font(data + 1, size - 1, LOOSE);
         break;
     case 1:
         fuzz_hershey(data + 1, size - 1);
@@ -416,13 +539,41 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         fuzz_atlas(data + 1, size - 1);
         break;
     case 3:
-        fuzz_lff(data + 1, size - 1);
+        fuzz_lff(data + 1, size - 1, LOOSE_LFF);
         break;
     case 4:
         fuzz_shx(data + 1, size - 1);
         break;
     case 5:
         fuzz_variable(data + 1, size - 1);
+        break;
+    case 6:
+        caps.max_faces = 1;
+        fuzz_font(data + 1, size - 1, caps);
+        break;
+    case 7:
+        caps.max_tables = 11;
+        fuzz_font(data + 1, size - 1, caps);
+        break;
+    case 8:
+        caps.max_glyphs = 8;
+        fuzz_font(data + 1, size - 1, caps);
+        break;
+    case 9:
+        caps.max_axes = 1;
+        fuzz_font(data + 1, size - 1, caps);
+        break;
+    case 10:
+        tight_lff.max_points = 8;
+        fuzz_lff(data + 1, size - 1, tight_lff);
+        break;
+    case 11:
+        tight_lff.max_glyphs = 2;
+        fuzz_lff(data + 1, size - 1, tight_lff);
+        break;
+    case 12:
+        caps.collection_index = 1;
+        fuzz_font(data + 1, size - 1, caps);
         break;
     default:
         break;
