@@ -571,3 +571,11 @@ repo's `DECISIONS.md` sets it.
   2026-12-22** as written, SHA-256 with carriage returns removed (card X23)
   `7b794c224b3c542092fcbec6f7d5b97bb4847ca92611491d2c68cd7363839391`
   (card A108; the workspace's `prompts/owed_drafts_14_a106_record.md`).
+- **A glyph's working memory, stated** (A109, c, decided 2026-12-22 with the
+  user): 17 bytes an image pixel (msdfgen's float field and its error
+  correction's byte) and the outline's edges, in the generate desc's and the
+  atlas desc's comments. Text only, built 2026-12-22. Generating in tiles
+  waits for a caller's numbers. Draft:
+  `drafts/built/rbttext_working_memory_draft.h`, version 1, **approved by you
+  2026-12-22**, SHA-256 with carriage returns removed (card X23)
+  `cb437dcbb400de546019bfc7bd785973073962b4965215b797d724d36c08fe60`.

@@ -1243,6 +1243,13 @@ void rbttext_layout_destroy(rbttext_layout layout);
  * near the outline and keeps its corners sharp. Each image has a margin of
  * at least `distance_range` / 2 pixels around the outline, so a shader can
  * draw an outline or halo that wide.
+ *
+ * Generating an image takes working memory beside the caller's pixels: 17
+ * bytes for each of its pixels, over four times the image itself, and what
+ * the outline's edges take. It is allocated by the call and freed before the
+ * call returns, once for each call running at a time. An image of 64 by 64
+ * pixels takes 68 KiB, one of 16384 by 16384 takes 4.25 GiB. Asking for the
+ * size alone (NULL pixels) takes the edges' only.
  */
 typedef struct RBTTEXT_GLYPH_GENERATE_DESC {
 	/** This struct's type, RBT_STRUCT_TYPE_TEXT_GLYPH_GENERATE_DESC, and its chain (rbtcore.h, "Struct bases"). */
@@ -1355,7 +1362,9 @@ typedef struct RBTTEXT_ATLAS_DESC {
 	/** This struct's type, RBT_STRUCT_TYPE_TEXT_ATLAS_DESC, and its chain (rbtcore.h, "Struct bases"). */
 	RBT_STRUCT_BASE base;
 	/** Every glyph's em size in pixels (RBTTEXT_GLYPH_GENERATE_DESC). Finite
-	 * and above 0. */
+	 * and above 0. rbttext_atlas_add_layout() takes the same working memory
+	 * for each glyph it generates, one glyph at a time
+	 * (RBTTEXT_GLYPH_GENERATE_DESC). */
 	float pixels_per_em;
 	/** Every glyph's distance range in pixels (RBTTEXT_GLYPH_GENERATE_DESC),
 	 * reported back for the shader. Finite and above 0. */
