@@ -579,3 +579,14 @@ repo's `DECISIONS.md` sets it.
   `drafts/built/rbttext_working_memory_draft.h`, version 1, **approved by you
   2026-12-22**, SHA-256 with carriage returns removed (card X23)
   `cb437dcbb400de546019bfc7bd785973073962b4965215b797d724d36c08fe60`.
+- **A glyph's outline as a path** (A111, a, its recommendation taken 2026-12-22
+  with the user): an outline face's glyph as moves, lines, quadratic and cubic
+  segments in font units, counted then filled into the caller's array, with a
+  required cap on its segments, the same bits everywhere.
+  Draft: `rbttext_glyph_outline_draft.h`, version 7, **approved by you
+  2026-12-22**, Q1 to Q6 as recommended (version 7 is Q3's answer: a fill whose
+  two draws differ leaves 0s), SHA-256 with carriage returns removed (card X23)
+  `cb90c94fbea9231795082f8643662035cdc6e0e13914ff635bcc721382527cfb`
+  (card A113; the workspace's `prompts/owed_drafts_15_a111_record.md`). Not built.
+  Cards from its questions: A114 (generation's refusals), A115 (the atlas at
+  overlapping contours), A116 (the one refusal that writes).
