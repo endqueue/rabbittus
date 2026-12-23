@@ -17,7 +17,12 @@
 // any allocation of its run is out of memory, OK at 0 by 0 (HarfBuzz
 // drawing nothing without it, listed), or the refusal only where HarfBuzz
 // still drew an outline without it (listed; run_edges() says how that is
-// told); nothing of ours is left. tests/rbtarchive_allocfail.h says how each platform's
+// told); nothing of ours is left. Then a glyph's outline (card A111), each
+// allocation failed on a fresh face: the variable 'a' filled, and a VARC
+// glyph of two leaves (rbttext_varc_leaves.ttf) filled, then counted and
+// filled. A fill is whole, OK with no segments, no font, or out of memory
+// with every element all 0 or untouched, the 0s first; never OK with another
+// count. tests/rbtarchive_allocfail.h says how each platform's
 // allocations are failed; under a sanitizer the test reports itself
 // skipped.
 //
@@ -288,6 +293,155 @@ static void run_edges(void)
            (unsigned long long)without, (unsigned long long)not_a_font);
 }
 
+// ---- A glyph's outline (card A111) ------------------------------------------------
+
+static uint8_t leaves_font[FONT_CAPACITY];
+static uint64_t leaves_font_size;
+
+static bool read_leaves_font(const char *dir)
+{
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/rbttext_varc_leaves.ttf", dir);
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return false;
+    size_t size = fread(leaves_font, 1, sizeof(leaves_font), file);
+    fclose(file);
+    leaves_font_size = size;
+    return size > 0 && size < sizeof(leaves_font);
+}
+
+#define OUTLINE_CAPACITY 128
+#define OUTLINE_SENTINEL 0xA5
+static RBTTEXT_OUTLINE_SEGMENT outline[OUTLINE_CAPACITY];
+
+typedef struct outline_run
+{
+    bool made; // the face was
+    RBT_RESULT result;
+    uint32_t count;
+} outline_run;
+
+// 'a' of the font at [data].
+static uint32_t find_outline_glyph(const uint8_t *data, uint64_t size)
+{
+    RBTTEXT_FACE_DESC d = outline_desc(false);
+    d.data = data;
+    d.data_size = size;
+    rbttext_face face = NULL;
+    uint32_t glyph = 0;
+    CHECK(rbttext_face_create(&d, &face, NULL) == RBT_RESULT_OK);
+    if (face)
+        CHECK(rbttext_face_find_glyph(face, 0x61, &glyph) == RBT_RESULT_OK);
+    rbttext_face_destroy(face);
+    return glyph;
+}
+
+// [glyph] of the font at [data] filled into the array, marked before, on a
+// face of its own; [count_first]: counted by a call of its own before.
+static outline_run path_outline(const uint8_t *data, uint64_t size, uint32_t glyph, bool count_first)
+{
+    outline_run run = {false, RBT_RESULT_OK, 0};
+    memset(outline, OUTLINE_SENTINEL, sizeof(outline));
+    RBTTEXT_FACE_DESC d = outline_desc(false);
+    d.data = data;
+    d.data_size = size;
+    rbttext_face face = NULL;
+    run.result = rbttext_face_create(&d, &face, NULL);
+    if (run.result != RBT_RESULT_OK)
+        return run;
+    run.made = true;
+    if (count_first)
+        run.result = rbttext_face_get_glyph_outline(face, glyph, OUTLINE_CAPACITY, NULL, 0, &run.count, NULL);
+    if (run.result == RBT_RESULT_OK)
+        run.result = rbttext_face_get_glyph_outline(face, glyph, OUTLINE_CAPACITY, outline, OUTLINE_CAPACITY,
+                                                    &run.count, NULL);
+    rbttext_face_destroy(face);
+    return run;
+}
+
+// How many of the array's first elements are all 0, the rest untouched; -1
+// if any element is neither, or a 0 one follows an untouched one.
+static int zeroed_elements(void)
+{
+    int zeroed = 0;
+    bool past = false;
+    for (int i = 0; i < OUTLINE_CAPACITY; i++)
+    {
+        const uint8_t *bytes = (const uint8_t *)&outline[i];
+        size_t zeros = 0, marked = 0;
+        for (size_t b = 0; b < sizeof(outline[i]); b++)
+        {
+            zeros += bytes[b] == 0;
+            marked += bytes[b] == OUTLINE_SENTINEL;
+        }
+        if (marked == sizeof(outline[i]))
+            past = true;
+        else if (zeros == sizeof(outline[i]) && !past)
+            zeroed++;
+        else
+            return -1;
+    }
+    return zeroed;
+}
+
+// [differs]: whether some failure is expected to make a fill's two draws
+// differ with something written (HarfBuzz leaving a leaf out of one alone).
+static void run_outline(const char *name, const uint8_t *data, uint64_t size, bool count_first, bool differs)
+{
+    const uint32_t glyph = find_outline_glyph(data, size);
+    outline_run run = path_outline(data, size, glyph, count_first);
+    CHECK(run.made && run.result == RBT_RESULT_OK);
+    const uint32_t whole = run.count;
+    CHECK(whole > 0 && whole < OUTLINE_CAPACITY);
+    alloc_fail_begin(0);
+    run = path_outline(data, size, glyph, count_first);
+    alloc_fail_counts counts = alloc_fail_end();
+    CHECK(run.result == RBT_RESULT_OK && run.count == whole);
+    CHECK(counts.live == 0);
+    const uint64_t total = counts.made;
+    CHECK(total > 0);
+    uint64_t unmade = 0, ok = 0, empty = 0, not_a_font = 0, differed = 0, cleared = 0;
+    for (uint64_t n = 1; n <= total; n++)
+    {
+        alloc_fail_begin(n);
+        run = path_outline(data, size, glyph, count_first);
+        counts = alloc_fail_end();
+        CHECK(counts.failed);
+        CHECK(counts.live == 0);
+        const int zeroed = zeroed_elements();
+        if (!run.made)
+        {
+            CHECK(run.result == RBT_RESULT_OUT_OF_MEMORY || run.result == RBT_RESULT_TEXT_NOT_A_FONT);
+            CHECK(zeroed == 0);
+            unmade++;
+        }
+        else if (run.result == RBT_RESULT_OK && run.count == whole)
+            ok++;
+        else if (run.result == RBT_RESULT_OK && run.count == 0 && zeroed == 0)
+            empty++;
+        else if (run.result == RBT_RESULT_TEXT_NOT_A_FONT && run.count == 0 && zeroed == 0)
+            not_a_font++;
+        else if (run.result == RBT_RESULT_OUT_OF_MEMORY && run.count == 0 && zeroed >= 0)
+        {
+            differed++;
+            cleared += zeroed > 0;
+        }
+        else
+        {
+            printf("FAIL %s: allocation %llu of %llu failed: result %d, count %u of %u, %d elements zeroed\n", name,
+                   (unsigned long long)n, (unsigned long long)total, (int)run.result, run.count, whole, zeroed);
+            failures++;
+        }
+    }
+    CHECK((cleared > 0) == differs);
+    printf("  %s: %llu allocations of ours, each failed in turn: %llu no face, %llu whole, %llu drawn empty, %llu "
+           "no font, %llu out of memory for two draws that differ (%llu of them cleared elements)\n",
+           name, (unsigned long long)total, (unsigned long long)unmade, (unsigned long long)ok,
+           (unsigned long long)empty, (unsigned long long)not_a_font, (unsigned long long)differed,
+           (unsigned long long)cleared);
+}
+
 // ---- Running them -----------------------------------------------------------------
 
 typedef RBT_RESULT (*path_fn)(void);
@@ -381,9 +535,9 @@ int main(int argc, char **argv)
         printf("rbttext_allocfail_tests: skipped, no allocation can be failed in this build (a sanitizer's heap)\n");
         return 0;
     }
-    if (argc != 2 || !read_font(argv[1]) || !read_edges_font(argv[1]))
+    if (argc != 2 || !read_font(argv[1]) || !read_edges_font(argv[1]) || !read_leaves_font(argv[1]))
     {
-        printf("FAIL: the tests' data folder wasn't given, or its variable or edges font wasn't read\n");
+        printf("FAIL: the tests' data folder wasn't given, or its variable, edges or VARC leaves font wasn't read\n");
         return 1;
     }
     if (!alloc_fail_prepare((const void *)(uintptr_t)&run_path))
@@ -397,6 +551,9 @@ int main(int argc, char **argv)
     run_path("SHX face", path_shx, false);
     check_pre_read();
     run_edges();
+    run_outline("the variable 'a''s outline filled", font, font_size, false, false);
+    run_outline("a VARC glyph's outline filled", leaves_font, leaves_font_size, false, true);
+    run_outline("a VARC glyph's outline counted, then filled", leaves_font, leaves_font_size, true, true);
     if (failures)
     {
         printf("%d check(s) failed\n", failures);

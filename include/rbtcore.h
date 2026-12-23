@@ -178,7 +178,8 @@ typedef enum RBT_RESULT RBT_ENUM_BASE {
 	RBT_RESULT_NOT_FOUND = 4,
 	/** The call, or the part of it asked for, isn't built yet. */
 	RBT_RESULT_NOT_IMPLEMENTED = 5,
-	/** Over a limit the caller set. */
+	/** Over a limit the caller set, or a fixed one the module's header
+	 * names. */
 	RBT_RESULT_LIMIT = 6,
 	/** Valid input using a feature this module doesn't handle. */
 	RBT_RESULT_UNSUPPORTED = 7,

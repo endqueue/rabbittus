@@ -583,11 +583,28 @@ repo's `DECISIONS.md` sets it.
   with the user): an outline face's glyph as moves, lines, quadratic and cubic
   segments in font units, counted then filled into the caller's array, with a
   required cap on its segments, the same bits everywhere.
-  Draft: `rbttext_glyph_outline_draft.h`, version 7, **approved by you
+  **Built on the Fedora desktop 2026-12-23** (the workspace's
+  `prompts/owed_builds_21_a111_record.md`): `rbttext_face_get_glyph_outline()`,
+  its enum and struct, the draw callbacks' second mode, fourteen tests, the
+  CFF, CFF2, colour, bitmap and three VARC fonts, `rbttext_threads_tests`
+  (rabbittus' first `threads` label), the bits test's outline CRC (recorded
+  here first), the allocation-failure and no-allocation scenarios, the fuzz
+  target's outlines and selector 17. The atlas's pixels and least caps are
+  as before. Release, `rbttext_outline_bench`, medians of 11: a text glyph
+  counted in 0.64 us and filled in 1.59, 1,000 lines filled in 18.8, a glyph
+  refused at the whole work budget 27.6 ms; the atlas's size pass 68.5 us
+  before and 67.7 after for 1,000 lines, 0.313 and 0.326 for a square.
+  Found by its fuzz seed and fixed: generation cast the -infinite size of a
+  glyph whose points aren't finite; now refused as `INVALID_ARGUMENT`
+  (`regressions/rbttext_fuzz/varc_not_finite.bin`; card A114 changes the code).
+  A one-point contour is kept as the line of no length HarfBuzz draws for it.
+  Not verified yet: the Mac (macOS and iOS, `rabbittus-macos-metal`; the
+  outline CRC compared there first) and Windows (MSVC), at their port passes.
+  Draft: `drafts/built/rbttext_glyph_outline_draft.h`, version 7, **approved by you
   2026-12-22**, Q1 to Q6 as recommended (version 7 is Q3's answer: a fill whose
   two draws differ leaves 0s), SHA-256 with carriage returns removed (card X23)
   `cb90c94fbea9231795082f8643662035cdc6e0e13914ff635bcc721382527cfb`
-  (card A113; the workspace's `prompts/owed_drafts_15_a111_record.md`). Not built.
+  (card A113; the workspace's `prompts/owed_drafts_15_a111_record.md`).
   Cards from its questions: A114 (generation's refusals), A115 (the atlas at
   overlapping contours), A116 (the one refusal that writes).
 - **A subset of a face, rebuilt** (A112, a, its recommendation taken 2026-12-22

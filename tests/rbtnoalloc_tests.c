@@ -12,7 +12,8 @@
 // places, alone and split on a pool; Rabbittus Math's elementary functions,
 // each over 10,000 elements; Rabbittus Math's fog, each call over 4,096
 // points, and a noise volume's slice baked and read; Rabbittus Jobs' reference pool running a task; Rabbittus Text laying the
-// same label out again with a layout it keeps. Rend's frame needs a GPU:
+// same label out again with a layout it keeps, and taking a glyph's outline
+// again. Rend's frame needs a GPU:
 // ../rabbittustests measures it.
 //
 // Written in C, as the other tests of C headers are. Takes Rabbittus Text's data
@@ -1211,6 +1212,34 @@ static void test_text(const char *dir)
     }
     rbttext_layout_destroy(layout);
     rbttext_chain_destroy(chain);
+    rbttext_face_destroy(face);
+
+    // The variable 'a''s outline counted and filled, again after a first
+    // draw, on a face of its own at its default, with no bitmaps: HarfBuzz,
+    // linked in this executable, counts as ours too.
+    face = NULL;
+    CHECK(rbttext_face_create(&fd, &face, NULL) == RBT_RESULT_OK);
+    uint32_t glyph = 0;
+    static RBTTEXT_OUTLINE_SEGMENT segments[256];
+    if (face && rbttext_face_find_glyph(face, 'a', &glyph) == RBT_RESULT_OK)
+    {
+        uint32_t count = 0;
+        CHECK(rbttext_face_get_glyph_outline(face, glyph, 256, segments, 256, &count, NULL) == RBT_RESULT_OK);
+        CHECK(count > 0);
+        uint32_t wrong = 0;
+        start_counting();
+        for (int f = 0; f < FRAMES; f++)
+        {
+            uint32_t counted = 0, filled = 0;
+            if (rbttext_face_get_glyph_outline(face, glyph, 256, NULL, 0, &counted, NULL) != RBT_RESULT_OK ||
+                rbttext_face_get_glyph_outline(face, glyph, 256, segments, counted, &filled, NULL) != RBT_RESULT_OK ||
+                counted != count || filled != count)
+                wrong++;
+        }
+        stop_counting();
+        CHECK(wrong == 0);
+        report("Rabbittus Text taking one glyph's outline again, counted then filled");
+    }
     rbttext_face_destroy(face);
     free(font);
 }

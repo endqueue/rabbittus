@@ -5411,6 +5411,694 @@ static void test_edges_varc(void)
     printf("  the VARC glyph refused at 1,000 edges in %.4f s of CPU\n", (double)(end - start) / CLOCKS_PER_SEC);
 }
 
+// ---- A glyph's outline (card A111) --------------------------------------------
+
+// Past every glyph of the test fonts but the VARC ones made to be large.
+#define OUTLINE_TEST_SEGMENTS (1u << 14)
+#define OUTLINE_COUNT_SENTINEL 0xA5A5A5A5u
+
+static RBTTEXT_OUTLINE_SEGMENT outline_a[OUTLINE_TEST_SEGMENTS + 1];
+static RBTTEXT_OUTLINE_SEGMENT outline_b[OUTLINE_TEST_SEGMENTS + 1];
+
+static void mark_segments(RBTTEXT_OUTLINE_SEGMENT *segments, uint32_t count)
+{
+    memset(segments, 0xA5, count * sizeof(*segments));
+}
+
+static bool segments_marked(const RBTTEXT_OUTLINE_SEGMENT *segments, uint32_t count)
+{
+    const uint8_t *bytes = (const uint8_t *)segments;
+    for (size_t i = 0; i < count * sizeof(*segments); i++)
+    {
+        if (bytes[i] != 0xA5)
+            return false;
+    }
+    return true;
+}
+
+// One call that must be refused as [expected], [out_count] left at
+// [expected_count], the array untouched and the message holding [needle].
+static void expect_outline_refused(rbttext_face face, uint32_t glyph, uint32_t max_segments, uint32_t capacity,
+                                   RBT_RESULT expected, uint32_t expected_count, const char *needle, int line)
+{
+    RBTTEXT_OUTLINE_SEGMENT marked[8];
+    RBTTEXT_OUTLINE_SEGMENT *segments = capacity > 8 ? outline_a : marked;
+    const uint32_t room = capacity > 8 ? OUTLINE_TEST_SEGMENTS : 8;
+    mark_segments(segments, room);
+    uint32_t count = OUTLINE_COUNT_SENTINEL;
+    RBTTEXT_ERROR error;
+    error.message[0] = '\0';
+    RBT_RESULT result = rbttext_face_get_glyph_outline(face, glyph, max_segments, segments, capacity, &count, &error);
+    if (result != expected || count != expected_count || !segments_marked(segments, room) ||
+        strstr(error.message, needle) == NULL)
+    {
+        printf("FAIL %s (%s:%d): glyph %u at max_segments %u, capacity %u: expected %d, count %u, \"%s\"; got %d, "
+               "count %u, \"%s\"%s\n",
+               current_test, __FILE__, line, glyph, max_segments, capacity, (int)expected, expected_count, needle,
+               (int)result, count, error.message, segments_marked(segments, room) ? "" : ", the array written");
+        failures++;
+    }
+}
+
+// Refused alike when only counted and when filled.
+static void expect_no_outline(rbttext_face face, uint32_t glyph, uint32_t max_segments, RBT_RESULT expected,
+                              uint32_t expected_count, const char *needle, int line)
+{
+    expect_outline_refused(face, glyph, max_segments, 0, expected, expected_count, needle, line);
+    expect_outline_refused(face, glyph, max_segments, 8, expected, expected_count, needle, line);
+    expect_outline_refused(face, glyph, max_segments, OUTLINE_TEST_SEGMENTS, expected, expected_count, needle, line);
+}
+
+// A glyph that is OK with no segments, counted and filled.
+static void expect_empty_outline(rbttext_face face, uint32_t glyph, int line)
+{
+    for (uint32_t capacity = 0; capacity <= 8; capacity += 8)
+    {
+        RBTTEXT_OUTLINE_SEGMENT marked[8];
+        mark_segments(marked, 8);
+        uint32_t count = OUTLINE_COUNT_SENTINEL;
+        RBTTEXT_ERROR error;
+        RBT_RESULT result = rbttext_face_get_glyph_outline(face, glyph, 1, marked, capacity, &count, &error);
+        if (result != RBT_RESULT_OK || count != 0 || !segments_marked(marked, 8) || error.message[0] != '\0')
+        {
+            printf("FAIL %s (%s:%d): glyph %u, capacity %u: expected OK, count 0; got %d, count %u, \"%s\"\n",
+                   current_test, __FILE__, line, glyph, capacity, (int)result, count, error.message);
+            failures++;
+        }
+    }
+}
+
+// The glyph's outline counted, then filled into [out] (OUTLINE_TEST_SEGMENTS
+// and one more long), the elements past the count still marked: its count,
+// or 0 with a failure.
+static uint32_t take_outline(rbttext_face face, uint32_t glyph, RBTTEXT_OUTLINE_SEGMENT *out, int line)
+{
+    uint32_t counted = OUTLINE_COUNT_SENTINEL, filled = OUTLINE_COUNT_SENTINEL;
+    RBTTEXT_ERROR error;
+    mark_segments(out, OUTLINE_TEST_SEGMENTS + 1);
+    RBT_RESULT count_result =
+        rbttext_face_get_glyph_outline(face, glyph, OUTLINE_TEST_SEGMENTS, out, 0, &counted, &error);
+    const bool untouched = segments_marked(out, OUTLINE_TEST_SEGMENTS + 1);
+    const uint32_t null_counted_before = counted;
+    if (count_result == RBT_RESULT_OK)
+        count_result = rbttext_face_get_glyph_outline(face, glyph, OUTLINE_TEST_SEGMENTS, NULL, 0, &counted, NULL);
+    RBT_RESULT result = count_result;
+    if (count_result == RBT_RESULT_OK)
+        result = rbttext_face_get_glyph_outline(face, glyph, OUTLINE_TEST_SEGMENTS, out, OUTLINE_TEST_SEGMENTS, &filled,
+                                                &error);
+    if (result != RBT_RESULT_OK || !untouched || counted != null_counted_before || filled != counted ||
+        !segments_marked(out + filled, OUTLINE_TEST_SEGMENTS + 1 - filled))
+    {
+        printf("FAIL %s (%s:%d): glyph %u's outline: result %d, counted %u then %u, filled %u, \"%s\"\n", current_test,
+               __FILE__, line, glyph, (int)result, null_counted_before, counted, filled,
+               result == RBT_RESULT_OK ? "" : error.message);
+        failures++;
+        return 0;
+    }
+    return filled;
+}
+
+static bool positive_zero(float v)
+{
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits == 0;
+}
+
+static bool finite_point(float x, float y)
+{
+    // Never -0: every zero is written +0.
+    return isfinite(x) && isfinite(y) && (x != 0.0f || positive_zero(x)) && (y != 0.0f || positive_zero(y));
+}
+
+// The outline's form: each contour a MOVE, at least one segment and a
+// CLOSE, the last segment ending at the MOVE's bits; every point finite and
+// every unused field 0. [*out_drawn]: its LINE, QUADRATIC and CUBIC segments.
+static bool well_formed(const RBTTEXT_OUTLINE_SEGMENT *s, uint32_t count, uint32_t *out_drawn)
+{
+    uint32_t drawn = 0, in_contour = 0;
+    bool open = false;
+    float start[2] = {0, 0}, last[2] = {0, 0};
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const bool none1 = positive_zero(s[i].x1) && positive_zero(s[i].y1);
+        const bool none2 = positive_zero(s[i].x2) && positive_zero(s[i].y2);
+        if (!finite_point(s[i].x1, s[i].y1) || !finite_point(s[i].x2, s[i].y2) || !finite_point(s[i].x, s[i].y))
+            return false;
+        switch (s[i].kind)
+        {
+        case RBTTEXT_OUTLINE_SEGMENT_KIND_MOVE:
+            if (open || !none1 || !none2)
+                return false;
+            open = true;
+            in_contour = 0;
+            start[0] = s[i].x;
+            start[1] = s[i].y;
+            break;
+        case RBTTEXT_OUTLINE_SEGMENT_KIND_LINE:
+            if (!open || !none1 || !none2)
+                return false;
+            in_contour++;
+            break;
+        case RBTTEXT_OUTLINE_SEGMENT_KIND_QUADRATIC:
+            if (!open || !none2)
+                return false;
+            in_contour++;
+            break;
+        case RBTTEXT_OUTLINE_SEGMENT_KIND_CUBIC:
+            if (!open)
+                return false;
+            in_contour++;
+            break;
+        case RBTTEXT_OUTLINE_SEGMENT_KIND_CLOSE:
+            if (!open || in_contour == 0 || !none1 || !none2 || !positive_zero(s[i].x) || !positive_zero(s[i].y))
+                return false;
+            if (memcmp(start, last, sizeof(start)) != 0)
+                return false;
+            drawn += in_contour;
+            open = false;
+            break;
+        default:
+            return false;
+        }
+        last[0] = s[i].x;
+        last[1] = s[i].y;
+    }
+    *out_drawn = drawn;
+    return !open;
+}
+
+static void expect_segments(const RBTTEXT_OUTLINE_SEGMENT *got, uint32_t got_count,
+                            const RBTTEXT_OUTLINE_SEGMENT *expected, uint32_t expected_count, int line)
+{
+    if (got_count == expected_count && memcmp(got, expected, expected_count * sizeof(*expected)) == 0)
+        return;
+    printf("FAIL %s (%s:%d): expected %u segments, got %u:\n", current_test, __FILE__, line, expected_count, got_count);
+    for (uint32_t i = 0; i < got_count && i < 32; i++)
+        printf("  %u: kind %d (%g, %g) (%g, %g) (%g, %g)\n", i, (int)got[i].kind, got[i].x1, got[i].y1, got[i].x2,
+               got[i].y2, got[i].x, got[i].y);
+    failures++;
+}
+
+// Twice the signed area of a contour's end points: above 0 counter-clockwise.
+static double contour_turn(const RBTTEXT_OUTLINE_SEGMENT *s, uint32_t first)
+{
+    double turn = 0.0;
+    for (uint32_t i = first + 1; s[i].kind != RBTTEXT_OUTLINE_SEGMENT_KIND_CLOSE; i++)
+        turn += (double)s[i - 1].x * s[i].y - (double)s[i].x * s[i - 1].y;
+    return turn;
+}
+
+#define OUTLINE_MOVE(px, py) {RBTTEXT_OUTLINE_SEGMENT_KIND_MOVE, 0, 0, 0, 0, px, py}
+#define OUTLINE_LINE(px, py) {RBTTEXT_OUTLINE_SEGMENT_KIND_LINE, 0, 0, 0, 0, px, py}
+#define OUTLINE_QUAD(cx, cy, px, py) {RBTTEXT_OUTLINE_SEGMENT_KIND_QUADRATIC, cx, cy, 0, 0, px, py}
+#define OUTLINE_CUBIC(ax, ay, bx, by, px, py) {RBTTEXT_OUTLINE_SEGMENT_KIND_CUBIC, ax, ay, bx, by, px, py}
+#define OUTLINE_CLOSE {RBTTEXT_OUTLINE_SEGMENT_KIND_CLOSE, 0, 0, 0, 0, 0, 0}
+
+// Font A's 'a' and the edges font's square, in the fonts' order.
+static const RBTTEXT_OUTLINE_SEGMENT square_segments[6] = {
+    OUTLINE_MOVE(64, 0), OUTLINE_LINE(64, 384), OUTLINE_LINE(448, 384), OUTLINE_LINE(448, 0), OUTLINE_LINE(64, 0),
+    OUTLINE_CLOSE};
+
+// A face of the data folder's [name], its bytes in tracked memory, at
+// [variation] when not NULL; NULL with a failure.
+static rbttext_face open_data_face_at(const char *name, const RBTTEXT_VARIATION *variation)
+{
+    size_t size = 0;
+    uint8_t *font = read_data(name, &size);
+    CHECK(font != NULL);
+    if (!font)
+        return NULL;
+    RBTTEXT_FACE_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.base.type = RBT_STRUCT_TYPE_TEXT_FACE_DESC;
+    desc.data = font;
+    desc.data_size = size;
+    desc.copy_data = true;
+    desc.variations = variation;
+    desc.variation_count = variation ? 1 : 0;
+    loose_caps(&desc);
+    rbttext_face face = NULL;
+    RBTTEXT_ERROR error;
+    RBT_RESULT result = rbttext_face_create(&desc, &face, &error);
+    CHECK(result == RBT_RESULT_OK);
+    if (result != RBT_RESULT_OK)
+        printf("  %s: %s\n", name, error.message);
+    free(font);
+    track_face(face);
+    return face;
+}
+
+static rbttext_face open_data_face(const char *name)
+{
+    return open_data_face_at(name, NULL);
+}
+
+static uint32_t glyph_of(rbttext_face face, uint32_t codepoint)
+{
+    uint32_t glyph = 0;
+    CHECK(rbttext_face_find_glyph(face, codepoint, &glyph) == RBT_RESULT_OK);
+    return glyph;
+}
+
+static uint32_t glyph_count_of(rbttext_face face)
+{
+    RBTTEXT_FACE_METRICS metrics;
+    memset(&metrics, 0, sizeof(metrics));
+    metrics.base.type = RBT_STRUCT_TYPE_TEXT_FACE_METRICS;
+    CHECK(rbttext_face_get_metrics(face, &metrics) == RBT_RESULT_OK);
+    return metrics.glyph_count;
+}
+
+static void test_outline_arguments(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    RBTTEXT_STROKE_FACE_DESC sd = stroke_desc();
+    rbttext_face stroke = NULL;
+    CHECK(rbttext_face_create_stroke(&sd, &stroke, NULL) == RBT_RESULT_OK);
+    track_face(stroke);
+    if (!a || !stroke)
+        return;
+    const RBT_RESULT invalid = RBT_RESULT_INVALID_ARGUMENT;
+    expect_outline_refused(NULL, A_LOWER_A, 6, 6, invalid, 0, "face is null", __LINE__);
+    expect_outline_refused(stroke, 1, 6, 6, invalid, 0, "stroke face", __LINE__);
+    expect_outline_refused(a, A_LOWER_A, 0, 6, invalid, 0, "max_segments is 0", __LINE__);
+    expect_outline_refused(a, 9, 6, 6, RBT_RESULT_NOT_FOUND, 0, "glyph 9 is past", __LINE__);
+    expect_outline_refused(a, UINT32_MAX, 6, 6, RBT_RESULT_NOT_FOUND, 0, "glyph 4294967295 is past", __LINE__);
+    // In parameter order: the face, the glyph, then max_segments.
+    expect_outline_refused(stroke, 9, 0, 6, invalid, 0, "stroke face", __LINE__);
+    expect_outline_refused(a, 9, 0, 6, RBT_RESULT_NOT_FOUND, 0, "glyph 9 is past", __LINE__);
+
+    RBTTEXT_ERROR error;
+    uint32_t count = OUTLINE_COUNT_SENTINEL;
+    CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, 6, NULL, 1, &count, &error) == invalid);
+    CHECK(count == 0);
+    CHECK(strstr(error.message, "segments is null") != NULL);
+    count = OUTLINE_COUNT_SENTINEL;
+    CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, 0, NULL, 1, &count, &error) == invalid);
+    CHECK(count == 0);
+    CHECK(strstr(error.message, "max_segments is 0") != NULL);
+    RBTTEXT_OUTLINE_SEGMENT marked[6];
+    mark_segments(marked, 6);
+    CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, 6, marked, 6, NULL, &error) == invalid);
+    CHECK(strstr(error.message, "out_count is null") != NULL);
+    CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, 6, NULL, 1, NULL, &error) == invalid);
+    CHECK(strstr(error.message, "segments is null") != NULL);
+    CHECK(segments_marked(marked, 6));
+    // With no error to fill.
+    CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, 0, marked, 6, &count, NULL) == invalid);
+}
+
+static void test_outline_square(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    if (!a)
+        return;
+    uint32_t count = OUTLINE_COUNT_SENTINEL;
+    CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, UINT32_MAX, NULL, 0, &count, NULL) == RBT_RESULT_OK);
+    CHECK(count == 6);
+    const uint32_t capacities[2] = {6, 100};
+    for (int i = 0; i < 2; i++)
+    {
+        RBTTEXT_OUTLINE_SEGMENT segments[101];
+        mark_segments(segments, 101);
+        count = OUTLINE_COUNT_SENTINEL;
+        RBTTEXT_ERROR error;
+        CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, UINT32_MAX, segments, capacities[i], &count, &error) ==
+              RBT_RESULT_OK);
+        CHECK(error.message[0] == '\0');
+        if (count <= 100)
+        {
+            expect_segments(segments, count, square_segments, 6, __LINE__);
+            CHECK(segments_marked(segments + count, 101 - count));
+        }
+    }
+}
+
+static void test_outline_quadratic(void)
+{
+    rbttext_face e = edges_face();
+    if (!e)
+        return;
+    static const RBTTEXT_OUTLINE_SEGMENT quad[3] = {OUTLINE_MOVE(64, 0), OUTLINE_QUAD(256, 384, 64, 0), OUTLINE_CLOSE};
+    static const RBTTEXT_OUTLINE_SEGMENT tear[4] = {OUTLINE_MOVE(64, 0), OUTLINE_QUAD(256, 384, 448, 0),
+                                                    OUTLINE_LINE(64, 0), OUTLINE_CLOSE};
+    uint32_t count = take_outline(e, E_QUAD, outline_a, __LINE__);
+    expect_segments(outline_a, count, quad, 3, __LINE__);
+    count = take_outline(e, E_TEAR, outline_a, __LINE__);
+    expect_segments(outline_a, count, tear, 4, __LINE__);
+
+    // A point TrueType implies halfway between two off-curve ones, and none
+    // finer than a half.
+    rbttext_face v = open_data_face("rbttext_variable_abc.ttf");
+    if (!v)
+        return;
+    count = take_outline(v, glyph_of(v, 0x61), outline_a, __LINE__);
+    uint32_t halves = 0, finer = 0;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const float values[2] = {outline_a[i].x, outline_a[i].y};
+        for (int k = 0; k < 2; k++)
+        {
+            const float twice = values[k] * 2.0f;
+            if (twice != floorf(twice))
+                finer++;
+            else if (values[k] != floorf(values[k]))
+                halves++;
+        }
+    }
+    CHECK(halves > 0);
+    CHECK(finer == 0);
+}
+
+static void test_outline_cubic(void)
+{
+    static const RBTTEXT_OUTLINE_SEGMENT square[6] = {OUTLINE_MOVE(64, 0),     OUTLINE_LINE(448, 0),
+                                                      OUTLINE_LINE(448, 384), OUTLINE_LINE(64, 384),
+                                                      OUTLINE_LINE(64, 0),    OUTLINE_CLOSE};
+    static const RBTTEXT_OUTLINE_SEGMENT o[12] = {OUTLINE_MOVE(256, 0),
+                                                  OUTLINE_CUBIC(400, 0, 448, 100, 448, 192),
+                                                  OUTLINE_CUBIC(448, 300, 400, 384, 256, 384),
+                                                  OUTLINE_CUBIC(100, 384, 64, 300, 64, 192),
+                                                  OUTLINE_CUBIC(64, 100, 100, 0, 256, 0),
+                                                  OUTLINE_CLOSE,
+                                                  OUTLINE_MOVE(256, 64),
+                                                  OUTLINE_CUBIC(150, 64, 128, 120, 128, 192),
+                                                  OUTLINE_CUBIC(128, 260, 150, 320, 256, 320),
+                                                  OUTLINE_CUBIC(360, 320, 384, 260, 384, 192),
+                                                  OUTLINE_CUBIC(384, 120, 360, 64, 256, 64),
+                                                  OUTLINE_CLOSE};
+    static const char *const names[2] = {"rbttext_test_cff.otf", "rbttext_test_cff2.otf"};
+    for (int i = 0; i < 2; i++)
+    {
+        rbttext_face face = open_data_face(names[i]);
+        if (!face)
+            continue;
+        uint32_t count = take_outline(face, glyph_of(face, 0x61), outline_a, __LINE__);
+        expect_segments(outline_a, count, square, 6, __LINE__);
+        if (count == 6)
+            CHECK(contour_turn(outline_a, 0) > 0.0);
+        count = take_outline(face, glyph_of(face, 0x6F), outline_a, __LINE__);
+        expect_segments(outline_a, count, o, 12, __LINE__);
+        if (count == 12)
+        {
+            CHECK(contour_turn(outline_a, 0) > 0.0); // the outer contour, counter-clockwise
+            CHECK(contour_turn(outline_a, 6) < 0.0);
+        }
+    }
+    // TrueType's outer contour the other way.
+    CHECK(contour_turn(square_segments, 0) < 0.0);
+}
+
+static void test_outline_variable(void)
+{
+    const RBTTEXT_VARIATION weight = {0x77676874u, 432.7f};
+    rbttext_face plain = open_data_face("rbttext_variable_abc.ttf");
+    rbttext_face varied = open_data_face_at("rbttext_variable_abc.ttf", &weight);
+    if (!plain || !varied)
+        return;
+    const uint32_t glyph = glyph_of(varied, 0x61);
+    const uint32_t plain_count = take_outline(plain, glyph, outline_b, __LINE__);
+    const uint32_t count = take_outline(varied, glyph, outline_a, __LINE__);
+    uint32_t finer = 0;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const float twice = outline_a[i].x * 2.0f;
+        if (twice != floorf(twice))
+            finer++;
+    }
+    CHECK(finer > 0); // the deltas' fractions, unrounded
+    CHECK(count == plain_count); // the same points, moved
+    if (count == plain_count)
+        CHECK(count == 0 || memcmp(outline_a, outline_b, count * sizeof(outline_a[0])) != 0);
+}
+
+static void test_outline_empty(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    rbttext_face cff = open_data_face("rbttext_test_cff.otf");
+    rbttext_face cff2 = open_data_face("rbttext_test_cff2.otf");
+    if (!a || !cff || !cff2)
+        return;
+    expect_empty_outline(a, A_SPACE, __LINE__);
+    expect_empty_outline(cff, 0, __LINE__); // its .notdef draws nothing
+    expect_empty_outline(cff, glyph_of(cff, 0x20), __LINE__);
+    expect_empty_outline(cff2, 0, __LINE__);
+    expect_empty_outline(cff2, glyph_of(cff2, 0x20), __LINE__);
+    // Empty by design, told from a glyph that draws.
+    CHECK(take_outline(a, A_LOWER_A, outline_a, __LINE__) == 6);
+}
+
+static void test_outline_colour(void)
+{
+    rbttext_face color = open_data_face("rbttext_test_color.ttf");
+    rbttext_face cbdt = open_data_face("rbttext_test_cbdt.ttf");
+    if (!color || !cbdt)
+        return;
+    static const char none[] = "acde"; // COLR version 0, CBDT, COLR version 1, sbix
+    for (int i = 0; i < 4; i++)
+        expect_no_outline(color, glyph_of(color, (uint32_t)none[i]), 6, RBT_RESULT_UNSUPPORTED, 0, "bitmap or colour",
+                          __LINE__);
+    const uint32_t count = take_outline(color, glyph_of(color, 'b'), outline_a, __LINE__);
+    expect_segments(outline_a, count, square_segments, 6, __LINE__);
+    expect_empty_outline(color, glyph_of(color, 'f'), __LINE__); // no PNG: not told from a space
+    expect_empty_outline(color, 0, __LINE__);
+    // No outline table: every glyph, the space too.
+    expect_no_outline(cbdt, glyph_of(cbdt, 'c'), 6, RBT_RESULT_UNSUPPORTED, 0, "no outlines", __LINE__);
+    expect_no_outline(cbdt, glyph_of(cbdt, ' '), 6, RBT_RESULT_UNSUPPORTED, 0, "no outlines", __LINE__);
+}
+
+// Font A with the end of 'a''s glyf data at [bytes] past its start (its
+// next loca offset; loca is long here).
+static void cut_glyph(Bytes *out, uint32_t bytes)
+{
+    *out = font_a;
+    const uint32_t record = find_record(out, 0, "loca");
+    CHECK(record != 0);
+    if (!record)
+        return;
+    const uint32_t loca = get32(out, record + 8);
+    set32(out, loca + (A_LOWER_A + 1) * 4, get32(out, loca + A_LOWER_A * 4) + bytes);
+}
+
+static void test_outline_failed(void)
+{
+    static Bytes cut;
+    // Past the header (10 bytes), the contour's end, the instructions' size
+    // and the flags (8 bytes), into the coordinates.
+    cut_glyph(&cut, 20);
+    rbttext_face face = open_face(&cut, 0);
+    if (face)
+    {
+        expect_no_outline(face, A_LOWER_A, 6, RBT_RESULT_TEXT_NOT_A_FONT, 0, "can't be read", __LINE__);
+        CHECK(take_outline(face, A_LOWER_F, outline_a, __LINE__) == 6); // the others as they were
+    }
+    cut_glyph(&cut, 8); // inside its header: HarfBuzz draws it as empty
+    static Bytes header;
+    header = cut;
+    face = open_face(&header, 0);
+    if (face)
+        expect_empty_outline(face, A_LOWER_A, __LINE__);
+
+    // The CFF square's charstring: its rmoveto (21, after 64 and 0) made a
+    // callsubr (10) of a subroutine the font doesn't have.
+    size_t size = 0;
+    uint8_t *cff = read_data("rbttext_test_cff.otf", &size);
+    CHECK(cff != NULL);
+    if (!cff)
+        return;
+    static const uint8_t square_start[4] = {139 + 64, 22, 0xF8, 0x14}; // 64 hmoveto 384
+    uint32_t broken = 0;
+    for (size_t i = 0; i + sizeof(square_start) <= size; i++)
+    {
+        if (memcmp(cff + i, square_start, sizeof(square_start)) == 0)
+        {
+            cff[i + 1] = 10; // callsubr, and the font has none
+            broken++;
+        }
+    }
+    CHECK(broken == 1);
+    static Bytes broken_cff;
+    memset(&broken_cff, 0, sizeof(broken_cff));
+    CHECK(size <= sizeof(broken_cff.data));
+    if (size <= sizeof(broken_cff.data))
+    {
+        memcpy(broken_cff.data, cff, size);
+        broken_cff.size = (uint32_t)size;
+    }
+    free(cff);
+    face = open_face(&broken_cff, 0);
+    if (face)
+        expect_no_outline(face, glyph_of(face, 0x61), 6, RBT_RESULT_TEXT_NOT_A_FONT, 0, "can't be read", __LINE__);
+}
+
+static void test_outline_budget(void)
+{
+    rbttext_face face = open_data_face("rbttext_varc_budget.ttf");
+    if (!face)
+        return;
+    const uint32_t glyph = glyph_of(face, 0x61);
+    expect_no_outline(face, glyph, 1u << 18, RBT_RESULT_LIMIT, 0, "work budget", __LINE__);
+    // Generation draws what HarfBuzz gave before the budget ran out.
+    RBTTEXT_ERROR error;
+    CHECK(size_pass(face, glyph, 1u << 18, &error) == RBT_RESULT_OK);
+}
+
+static void test_outline_cap(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    rbttext_face e = edges_face();
+    if (!a || !e)
+        return;
+    expect_no_outline(a, A_LOWER_A, 5, RBT_RESULT_LIMIT, UINT32_MAX,
+                      "glyph 2's outline is over max_segments of 5 segments", __LINE__);
+    expect_no_outline(a, A_LOWER_A, 1, RBT_RESULT_LIMIT, UINT32_MAX,
+                      "glyph 2's outline is over max_segments of 1 segments", __LINE__);
+    RBTTEXT_OUTLINE_SEGMENT segments[6];
+    uint32_t count = OUTLINE_COUNT_SENTINEL;
+    CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, 6, segments, 6, &count, NULL) == RBT_RESULT_OK);
+    CHECK(count == 6);
+    // Each of the 5,000 one-point contours is drawn as a line of no length,
+    // kept as the font's (its edges, which the atlas drops, are none); then
+    // the square.
+    const uint32_t kept = 3 * E_EMPTY_CONTOURS;
+    expect_no_outline(e, E_EMPTY_SQUARE, kept + 5, RBT_RESULT_LIMIT, UINT32_MAX,
+                      "glyph 6's outline is over max_segments of 15005 segments", __LINE__);
+    count = OUTLINE_COUNT_SENTINEL;
+    CHECK(rbttext_face_get_glyph_outline(e, E_EMPTY_SQUARE, kept + 6, outline_a, kept + 6, &count, NULL) ==
+          RBT_RESULT_OK);
+    CHECK(count == kept + 6);
+    if (count == kept + 6)
+    {
+        static const RBTTEXT_OUTLINE_SEGMENT point_segments[3] = {
+            {RBTTEXT_OUTLINE_SEGMENT_KIND_MOVE, 0, 0, 0, 0, 256, 192},
+            {RBTTEXT_OUTLINE_SEGMENT_KIND_LINE, 0, 0, 0, 0, 256, 192},
+            {RBTTEXT_OUTLINE_SEGMENT_KIND_CLOSE, 0, 0, 0, 0, 0, 0},
+        };
+        expect_segments(outline_a, 3, point_segments, 3, __LINE__);
+        expect_segments(outline_a + kept, 6, square_segments, 6, __LINE__);
+    }
+}
+
+static void test_outline_capacity(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    if (!a)
+        return;
+    expect_outline_refused(a, A_LOWER_A, 6, 5, RBT_RESULT_LIMIT, 6, "capacity of 5", __LINE__);
+    expect_outline_refused(a, A_LOWER_A, UINT32_MAX, 1, RBT_RESULT_LIMIT, 6, "capacity of 1", __LINE__);
+    // The cap first.
+    expect_outline_refused(a, A_LOWER_A, 5, 5, RBT_RESULT_LIMIT, UINT32_MAX, "max_segments of 5", __LINE__);
+}
+
+static void test_outline_not_finite(void)
+{
+    rbttext_face face = open_data_face("rbttext_varc_huge.ttf");
+    if (!face)
+        return;
+    const uint32_t glyph = glyph_of(face, 0x61);
+    expect_no_outline(face, glyph, 64, RBT_RESULT_TEXT_NOT_A_FONT, 0, "finite", __LINE__);
+    // Over the cap first: its count is under 64 and over 1.
+    expect_no_outline(face, glyph, 1, RBT_RESULT_LIMIT, UINT32_MAX, "max_segments of 1", __LINE__);
+    // Generation's answer to the same glyph, as it stands (card A114).
+    RBTTEXT_ERROR error;
+    CHECK(size_pass(face, glyph, 64, &error) == RBT_RESULT_INVALID_ARGUMENT);
+    CHECK(strstr(error.message, "pixels_per_em") != NULL);
+}
+
+// Every glyph of [face] but [skipped]: count then fill alike, twice the
+// same bytes, each contour closed exactly, and generation OK at three times
+// its segments. Returns how many were OK.
+static uint32_t check_every_outline(rbttext_face face, uint32_t skipped, bool edges)
+{
+    uint32_t taken = 0;
+    const uint32_t glyph_count = glyph_count_of(face);
+    for (uint32_t g = 0; g < glyph_count; g++)
+    {
+        if (g == skipped)
+            continue;
+        uint32_t counted = OUTLINE_COUNT_SENTINEL;
+        RBT_RESULT result =
+            rbttext_face_get_glyph_outline(face, g, OUTLINE_TEST_SEGMENTS, NULL, 0, &counted, NULL);
+        if (result == RBT_RESULT_UNSUPPORTED)
+            continue; // the colour fonts'
+        const uint32_t count = take_outline(face, g, outline_a, __LINE__);
+        const uint32_t again = take_outline(face, g, outline_b, __LINE__);
+        CHECK(count == counted);
+        CHECK(again == count);
+        CHECK(memcmp(outline_a, outline_b, count * sizeof(outline_a[0])) == 0);
+        uint32_t drawn = 0;
+        CHECK(well_formed(outline_a, count, &drawn));
+        if (count)
+            taken++;
+        if (!edges)
+            continue;
+        RBTTEXT_ERROR error;
+        CHECK(size_pass(face, g, drawn ? 3 * drawn : 1, &error) == RBT_RESULT_OK);
+        if (count)
+            CHECK(size_pass(face, g, 3 * count, &error) == RBT_RESULT_OK);
+    }
+    return taken;
+}
+
+static void every_outline(bool edges)
+{
+    static const struct
+    {
+        const char *name;
+        uint32_t skipped_codepoint; // the VARC glyph too large to fill, refused or not finite; 0 for none
+        uint32_t taken;             // the glyphs that draw
+    } fonts[] = {
+        {"rbttext_test_a.ttf", 0, 8},         {"rbttext_test_b.ttf", 0, 6},     {"rbttext_test_edges.ttf", 0, 7},
+        {"rbttext_variable_abc.ttf", 0, 3},   {"rbttext_test_cff.otf", 0, 2},   {"rbttext_test_cff2.otf", 0, 2},
+        {"rbttext_test_color.ttf", 0, 2},     {"rbttext_test_cbdt.ttf", 0, 0},  {"rbttext_varc_edges.ttf", 0x61, 1},
+    };
+    for (size_t i = 0; i < sizeof(fonts) / sizeof(fonts[0]); i++)
+    {
+        rbttext_face face = open_data_face(fonts[i].name);
+        if (!face)
+            continue;
+        const uint32_t skipped = fonts[i].skipped_codepoint ? glyph_of(face, fonts[i].skipped_codepoint) : UINT32_MAX;
+        const uint32_t taken = check_every_outline(face, skipped, edges);
+        if (taken != fonts[i].taken)
+        {
+            printf("FAIL %s: %s: expected %u glyphs that draw, got %u\n", current_test, fonts[i].name, fonts[i].taken,
+                   taken);
+            failures++;
+        }
+    }
+    // The variable font between its masters.
+    const RBTTEXT_VARIATION weight = {0x77676874u, 637.0f};
+    rbttext_face varied = open_data_face_at("rbttext_variable_abc.ttf", &weight);
+    if (varied)
+        CHECK(check_every_outline(varied, UINT32_MAX, edges) >= 3);
+    // The budget font's leaf, 300 components of nothing and a square.
+    rbttext_face budget = open_data_face("rbttext_varc_budget.ttf");
+    if (budget)
+    {
+        const uint32_t count = take_outline(budget, 3, outline_a, __LINE__);
+        expect_segments(outline_a, count, square_segments, 6, __LINE__);
+    }
+}
+
+static void test_outline_closed(void)
+{
+    every_outline(false);
+    // The 4,000 leaves of 1,000 edges, only counted.
+    rbttext_face varc = open_data_face("rbttext_varc_edges.ttf");
+    if (!varc)
+        return;
+    uint32_t count = OUTLINE_COUNT_SENTINEL;
+    CHECK(rbttext_face_get_glyph_outline(varc, glyph_of(varc, 0x61), UINT32_MAX, NULL, 0, &count, NULL) ==
+          RBT_RESULT_OK);
+    CHECK(count == 4008000);
+}
+
+static void test_outline_edges(void)
+{
+    every_outline(true);
+}
+
 static void run(const char *name, void (*test)(void))
 {
     current_test = name;
@@ -5524,6 +6212,22 @@ int main(int argc, char **argv)
     RUN(test_edges_add_layout);
     RUN(test_edges_save_load);
     RUN(test_edges_varc);
+
+    // A glyph's outline (card A111).
+    RUN(test_outline_arguments);
+    RUN(test_outline_square);
+    RUN(test_outline_quadratic);
+    RUN(test_outline_cubic);
+    RUN(test_outline_variable);
+    RUN(test_outline_empty);
+    RUN(test_outline_colour);
+    RUN(test_outline_failed);
+    RUN(test_outline_budget);
+    RUN(test_outline_cap);
+    RUN(test_outline_capacity);
+    RUN(test_outline_not_finite);
+    RUN(test_outline_closed);
+    RUN(test_outline_edges);
 
     printf("rbttext_tests: %d tests, %d passed, %d pending (not implemented yet), %d failed\n", tests_run,
            tests_passed, tests_pending, tests_failed);

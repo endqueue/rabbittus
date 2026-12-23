@@ -270,6 +270,7 @@ struct rbttext_atlas_entry
     float plane_bottom;
 };
 RBT_PLAIN_DATA(rbttext_atlas_entry);
+RBT_PLAIN_DATA(RBTTEXT_OUTLINE_SEGMENT);
 
 struct rbttext_atlas_t
 {

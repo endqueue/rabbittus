@@ -13,13 +13,13 @@ extern "C" {
 /**
  * @file rbttext.h
  * @brief Rabbittus Text - text into positioned glyphs, and the glyphs' distance-field
- * atlas.
+ * atlas, and their outlines.
  *
  * General purpose: it doesn't know what the text is for. A string, a style
  * and a width go in; glyph ids, positions, source byte ranges and boxes come
  * out, and for the glyphs a multi-channel signed distance field atlas
- * (MTSDF) to draw them from, or for a single-stroke face the strokes as line
- * segments.
+ * (MTSDF) to draw them from, or their outlines as contours of lines and
+ * curves, or for a single-stroke face the strokes as line segments.
  *
  * What it holds, each an object the caller creates and passes in:
  *   - Faces (#rbttext_face): an OpenType or TrueType font made from bytes the
@@ -47,12 +47,17 @@ extern "C" {
  *     cached, compared or sent to another machine by its caller.
  *
  * @par Coordinates
- * Two spaces, and every field says which it is in:
+ * Three spaces, and every field says which it is in:
  *   - Font space, for what describes a face (RBTTEXT_FACE_METRICS, and the
  *     polylines a caller gives rbttext_face_create_stroke()): em units (1 is
  *     the em), y up, the origin on the baseline at the glyph's pen
  *     position. A descender is negative.
- *   - Layout space, for everything Rabbittus Text produces: x right, y down, the
+ *   - Font units, for a glyph's outline (rbttext_face_get_glyph_outline()):
+ *     the font's design units, RBTTEXT_FACE_METRICS's `units_per_em` to the
+ *     em, y up, the origin on the baseline at the glyph's pen position; a
+ *     variable face's points at its variations, their fractions kept.
+ *   - Layout space, for everything else Rabbittus Text produces (but a glyph's
+ *     outline and a stroke face's polylines): x right, y down, the
  *     origin at the top-left of the layout, in output units, which are em
  *     units times RBTTEXT_LAYOUT_DESC's `em_size` (an `em_size` of 1 gives em
  *     units, a pixel size gives pixels). An atlas glyph's plane bounds are
@@ -71,7 +76,8 @@ extern "C" {
  * change after they are created, so the calls that only read them may
  * overlap each other, from any number of threads - building layouts (each
  * on its own layout), generating glyphs with rbttext_generate_glyph(),
- * inserting into atlases (each its own) and the face and chain getters.
+ * taking their outlines with rbttext_face_get_glyph_outline(), inserting
+ * into atlases (each its own) and the face and chain getters.
  * None of them may overlap the destroy of a face or chain they read. Each
  * call that may is marked. rbttext_generate_glyph() is the expensive call
  * and takes no layout or atlas, so a caller can spread generation over its
@@ -88,18 +94,28 @@ extern "C" {
  *     index.
  *   - RBT_RESULT_LIMIT: an atlas over its `max_pages`, a glyph larger than
  *     one page, a glyph's outline past its generate or atlas desc's
- *     `max_edges` (counted as it is drawn), or a font past a cap its face
- *     desc sets (`max_data_size`,
+ *     `max_edges` (counted as it is drawn), a glyph's outline past
+ *     rbttext_face_get_glyph_outline()'s `max_segments`, or past the work
+ *     budget a glyph is drawn within (HarfBuzz's, 2^24 of its units, fixed
+ *     by the build, the one rbttext_generate_glyph() draws within), or a
+ *     font past a cap its face desc sets (`max_data_size`,
  *     `max_faces`, `max_tables`, `max_glyphs`, `max_axes`, `max_points`,
- *     `max_steps`): the caller's bound, compared with what the file lays
- *     out or what reading it makes, so it is told apart from
+ *     `max_steps`): the caller's bound or the build's, compared with what
+ *     the file lays out or what reading it makes, so it is told apart from
  *     RBT_RESULT_TEXT_NOT_A_FONT.
  *   - RBT_RESULT_CORRUPT_DATA: saved atlas bytes that fail their checksum.
  *   - RBT_RESULT_UNSUPPORTED: saved atlas bytes in a format version this
  *     build doesn't read; a font container or outline kind Rabbittus Text
- *     doesn't read (dfont, 'typ1'; an SHX big font).
+ *     doesn't read (dfont, 'typ1'; an SHX big font); a glyph given only as
+ *     a bitmap or colour layers, where its outline is asked for.
  *   - RBT_RESULT_OUT_OF_MEMORY: an allocation failed; nothing the call
- *     made is left behind.
+ *     made is left behind; for rbttext_face_get_glyph_outline(), also a
+ *     fill whose two draws differ (an allocation HarfBuzz failed without
+ *     saying so), which may leave the caller's array's first elements 0.
+ * Of the RBT_RESULT_TEXT_* codes (rbtcore.h), RBT_RESULT_TEXT_NOT_A_FONT is
+ * bytes that aren't a font the call reads, or one too broken to read; for
+ * an outline, also HarfBuzz's allocation failing inside its draw, and where
+ * it failed loading a table of the face, every later outline of the face.
  *
  * @par Error messages
  * Every call that can fail for a reason worth a sentence takes an
@@ -122,7 +138,8 @@ extern "C" {
  * Nothing in a desc has a default. A size, a range or a limit left at 0 is
  * refused unless its comment says what 0 means; which OpenType features
  * apply is the caller's to say, kerning and ligatures included. Each face
- * desc's caps, and the generate and atlas descs' `max_edges`, are required:
+ * desc's caps, the generate and atlas descs' `max_edges` and
+ * rbttext_face_get_glyph_outline()'s `max_segments` are required:
  * a cap of 0 is refused, except `max_axes`, whose 0 means no axes; a cap's
  * type's largest value means no cap.
  *
@@ -181,7 +198,8 @@ typedef struct rbttext_face_t *rbttext_face;
 /** @brief What a face's glyphs are. */
 typedef enum RBTTEXT_FACE_KIND RBT_ENUM_BASE {
 	/** Filled outlines (OpenType or TrueType), drawn from an atlas's
-	 * distance fields. */
+	 * distance fields or taken as outlines
+	 * (rbttext_face_get_glyph_outline()). */
 	RBTTEXT_FACE_KIND_OUTLINE = 1,
 	/** Open polylines, drawn as lines; no distance field. */
 	RBTTEXT_FACE_KIND_STROKE = 2,
@@ -762,6 +780,128 @@ RBT_RESULT rbttext_face_find_glyph(rbttext_face face, uint32_t codepoint, uint32
 RBT_RESULT rbttext_face_get_glyph_strokes(rbttext_face face, uint32_t glyph, const RbtVec2 **out_points,
                                        uint32_t *out_point_count, const RBTTEXT_STROKE_POLYLINE **out_polylines,
                                        uint32_t *out_polyline_count);
+
+/** @brief What one segment of a glyph's outline is
+ * (rbttext_face_get_glyph_outline()): every value the call gives, at every
+ * version; a new kind would be a new call. Never 0. */
+typedef enum RBTTEXT_OUTLINE_SEGMENT_KIND RBT_ENUM_BASE {
+	/** Starts a contour at (`x`, `y`). The control points are 0. */
+	RBTTEXT_OUTLINE_SEGMENT_KIND_MOVE = 1,
+	/** A straight line from the previous point to (`x`, `y`). The control
+	 * points are 0. */
+	RBTTEXT_OUTLINE_SEGMENT_KIND_LINE = 2,
+	/** A quadratic Bezier curve from the previous point through the control
+	 * point (`x1`, `y1`) to (`x`, `y`). `x2` and `y2` are 0. */
+	RBTTEXT_OUTLINE_SEGMENT_KIND_QUADRATIC = 3,
+	/** A cubic Bezier curve from the previous point through (`x1`, `y1`)
+	 * and (`x2`, `y2`) to (`x`, `y`). */
+	RBTTEXT_OUTLINE_SEGMENT_KIND_CUBIC = 4,
+	/** Ends the contour; the segment before it ends at the contour's MOVE
+	 * point exactly. Every point is 0. */
+	RBTTEXT_OUTLINE_SEGMENT_KIND_CLOSE = 5,
+} RBTTEXT_OUTLINE_SEGMENT_KIND;
+
+/** @brief One segment of a glyph's outline, in font units (rbttext.h,
+ * "Coordinates"). */
+/* Frozen: an element of a caller's array that rbttext_face_get_glyph_outline() fills. It never changes; a new need gets a new type. */
+typedef struct RBTTEXT_OUTLINE_SEGMENT {
+	RBTTEXT_OUTLINE_SEGMENT_KIND kind; /**< What it is. */
+	float x1;                          /**< The first control point's x (QUADRATIC, CUBIC); else 0. */
+	float y1;                          /**< The first control point's y (QUADRATIC, CUBIC); else 0. */
+	float x2;                          /**< The second control point's x (CUBIC); else 0. */
+	float y2;                          /**< The second control point's y (CUBIC); else 0. */
+	float x;                           /**< The end point's x (MOVE: the contour's start); 0 for CLOSE. */
+	float y;                           /**< The end point's y; 0 for CLOSE. */
+} RBTTEXT_OUTLINE_SEGMENT;
+
+/**
+ * @brief An outline face's glyph as contours of moves, lines, quadratic and
+ * cubic segments, in font units: the glyph as HarfBuzz draws it, at the
+ * face's variations, unhinted, at no size.
+ *
+ * Each contour is a MOVE, at least one LINE, QUADRATIC or CUBIC segment,
+ * the last ending exactly at the MOVE's point, and a CLOSE, in the font's
+ * order and winding (TrueType's outer contours clockwise, CFF's
+ * counter-clockwise; contours may overlap). Filled by the nonzero winding
+ * rule, as TrueType and CFF define a glyph, the outline is the glyph: the
+ * outline rbttext_generate_glyph() makes its distance field from, where
+ * overlapping contours may leave a pixel or two inside marked outside. A
+ * segment whose points all equal its start is kept.
+ *
+ * With @p capacity 0 (@p segments then may be NULL), only counts them. A
+ * fill draws the glyph twice, once to check it and once to write it, so
+ * nothing is written on any refusal but RBT_RESULT_OUT_OF_MEMORY, which may
+ * leave zeros (below). Refusals are found in this order: the arguments in
+ * parameter order, the cap, the budget, a point not finite, a failed draw
+ * or a glyph with no outline but colour or a PNG bitmap, @p capacity, a
+ * fill's two draws differing.
+ *
+ * @warning Some cuts HarfBuzz makes without saying so are given as drawn,
+ * as rbttext_generate_glyph() draws them: a VARC component past its
+ * nesting (64) or its 16,384 visits, on a cycle, or whose leaf fails, is
+ * left out; a glyph given only as a bitmap other than PNG, or whose drawing
+ * scratch fails to allocate, or a glyf glyph whose data is shorter than its
+ * header, is RBT_RESULT_OK with no segments. HarfBuzz's allocation failing
+ * inside a draw may show as RBT_RESULT_TEXT_NOT_A_FONT, and where it fails
+ * loading one of the face's tables, every later outline of the face is that
+ * code.
+ *
+ * The same face and glyph give the same segments on every platform, as
+ * rbttext_generate_glyph()'s pixels.
+ *
+ * Allocates nothing of Rabbittus Text's. HarfBuzz keeps its drawing scratch
+ * on the face, made at the face's first draw (and while draws overlap).
+ *
+ * Thread: only reads the face; may overlap any other call that only reads
+ * it, from any thread, this one included.
+ *
+ * @param[in]  face         An outline face.
+ * @param[in]  glyph        A glyph id of @p face, below its `glyph_count`.
+ * @param[in]  max_segments The most segments the outline may have, of
+ *                          every kind, MOVE and CLOSE included: not 0;
+ *                          UINT32_MAX for no cap but `out_count`'s own
+ *                          (below). Counted as the outline is drawn, and
+ *                          a glyph past it refused there. It bounds what is
+ *                          written, not the work, which a budget of the
+ *                          build bounds (rbttext.h, "Results"). A glyph's
+ *                          edges (rbttext.h, "Edges") are at most 3 times
+ *                          its outline's LINE, QUADRATIC and CUBIC
+ *                          segments.
+ * @param[out] segments     Receives the segments. May be NULL when
+ *                          @p capacity is 0.
+ * @param[in]  capacity     How many @p segments can hold: 0 to only
+ *                          count; else at least the count, or
+ *                          RBT_RESULT_LIMIT.
+ * @param[out] out_count    How many segments the outline has; on a
+ *                          refusal, as @return says. Never NULL.
+ * @param[out] out_error    Why it failed, when it did. May be NULL.
+ *
+ * @return RBT_RESULT_OK, @p out_count the count; RBT_RESULT_INVALID_ARGUMENT
+ *         for a NULL @p face, a stroke face, a @p max_segments of 0, a NULL
+ *         @p segments with a @p capacity above 0, or a NULL @p out_count;
+ *         RBT_RESULT_NOT_FOUND if @p glyph is at or past the face's
+ *         `glyph_count`; RBT_RESULT_LIMIT with @p out_count UINT32_MAX if
+ *         the outline has more than @p max_segments segments (or would
+ *         count UINT32_MAX), with @p out_count 0 if drawing it ran out the
+ *         work budget a glyph is drawn within (rbttext.h, "Results"), or
+ *         with @p out_count the count if @p capacity is above 0 and below
+ *         it; RBT_RESULT_TEXT_NOT_A_FONT if a point isn't finite or the
+ *         face's outline of the glyph can't be read;
+ *         RBT_RESULT_UNSUPPORTED if the glyph has no outline but colour
+ *         layers or a PNG bitmap, or the face has no outlines; or
+ *         RBT_RESULT_OUT_OF_MEMORY if the fill's second draw gave another
+ *         count than its first (HarfBuzz's allocation failing in one),
+ *         @p out_count 0, and any element of @p segments it had written
+ *         set to 0 (a kind of 0, never a segment's), the others untouched.
+ *         On every other result but RBT_RESULT_OK, @p segments is
+ *         untouched; @p out_count, when not NULL, is 0 unless said
+ *         otherwise here.
+ *
+ * @see rbttext_face_get_glyph_strokes() for a stroke face's glyph.
+ */
+RBT_RESULT rbttext_face_get_glyph_outline(rbttext_face face, uint32_t glyph, uint32_t max_segments,
+                                          RBTTEXT_OUTLINE_SEGMENT *segments, uint32_t capacity, uint32_t *out_count,
+                                          RBTTEXT_ERROR *out_error);
 
 /**
  * @brief Destroys a face.

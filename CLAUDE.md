@@ -343,7 +343,8 @@ CONVENTIONS.md's ("Code layout and structure", Tests).
   - **It needs threads** (`std::thread`, `std::atomic`: C has no portable form
     of them on every compiler the workspace builds with) and calls the C API
     only: `rbtarchive_tests.cpp` (its concurrent reads; `std::vector` for its
-    archives in memory), `rbtjobs_groups_tests.cpp`. Each header keeps a C test
+    archives in memory), `rbtjobs_groups_tests.cpp`,
+    `rbttext_threads_tests.cpp`. Each header keeps a C test
     beside it (`rbtarchive_allocfail_tests.c`, `rbtjobs_tests.c`), and
     `rbt_misuse_tests.c` includes every public header as C.
   - **It tests an internal C++ header** in `src/`, which it includes on

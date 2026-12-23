@@ -956,6 +956,16 @@ if (RABBITTUS_BUILD_TESTS)
     add_executable(rbttext_bits_tests tests/rbttext_bits_tests.c)
     target_link_libraries(rbttext_bits_tests PRIVATE rabbittus)
     add_test(NAME rbttext_bits_tests COMMAND rbttext_bits_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/rbttext)
+    # Outlines taken beside glyphs generated from one face (card A111): it
+    # starts threads, so it carries the label -tsan runs by.
+    add_executable(rbttext_threads_tests tests/rbttext_threads_tests.cpp)
+    target_link_libraries(rbttext_threads_tests PRIVATE rabbittus Threads::Threads)
+    add_test(NAME rbttext_threads_tests COMMAND rbttext_threads_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/rbttext)
+    set_tests_properties(rbttext_threads_tests PROPERTIES LABELS threads)
+    # What an outline and the atlas's drawing cost, measured by hand in
+    # Release: built, not registered.
+    add_executable(rbttext_outline_bench tests/rbttext_outline_bench.c)
+    target_link_libraries(rbttext_outline_bench PRIVATE rabbittus)
     # RbtJobs' contract (card L12): the scheduler check, serial runs and the
     # reference pool, which starts threads; run under -tsan too.
     # The Debug builds' overlap check every module opens its calls with

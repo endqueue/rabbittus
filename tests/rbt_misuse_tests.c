@@ -1279,6 +1279,13 @@ static void calls_with_destroyed_handles(void)
     {
         rbttext_face dead = dead_rbttext_face();
         if (!dead)
+            factory_missing("rbttext_face_get_glyph_outline");
+        else
+            expect_refused("rbttext_face_get_glyph_outline", rbttext_face_get_glyph_outline(dead, (uint32_t){0}, (uint32_t){0}, (RBTTEXT_OUTLINE_SEGMENT *){0}, (uint32_t){0}, (uint32_t *){0}, (RBTTEXT_ERROR *){0}));
+    }
+    {
+        rbttext_face dead = dead_rbttext_face();
+        if (!dead)
             factory_missing("rbttext_face_get_glyph_strokes");
         else
             expect_refused("rbttext_face_get_glyph_strokes", rbttext_face_get_glyph_strokes(dead, (uint32_t){0}, (const RbtVec2 **){0}, (uint32_t *){0}, (const RBTTEXT_STROKE_POLYLINE **){0}, (uint32_t *){0}));
@@ -2224,6 +2231,8 @@ int main(void)
     calls++;
     (void)rbttext_face_get_axis_count((rbttext_face){0});
     calls++;
+    expect_error("rbttext_face_get_glyph_outline", rbttext_face_get_glyph_outline((rbttext_face){0}, (uint32_t){0}, (uint32_t){0}, (RBTTEXT_OUTLINE_SEGMENT *){0}, (uint32_t){0}, (uint32_t *){0}, (RBTTEXT_ERROR *){0}));
+    calls++;
     expect_error("rbttext_face_get_glyph_strokes", rbttext_face_get_glyph_strokes((rbttext_face){0}, (uint32_t){0}, (const RbtVec2 **){0}, (uint32_t *){0}, (const RBTTEXT_STROKE_POLYLINE **){0}, (uint32_t *){0}));
     calls++;
     expect_error("rbttext_face_get_metrics", rbttext_face_get_metrics((rbttext_face){0}, (RBTTEXT_FACE_METRICS *){0}));
@@ -2259,7 +2268,7 @@ int main(void)
     _CrtSetDbgFlag(_CrtSetDbgFlag(_CRTDBG_REPORT_FLAG) | _CRTDBG_DELAY_FREE_MEM_DF);
 #endif
     calls_with_destroyed_handles();
-    printf("rbt_misuse_tests: %d calls with a destroyed handle (of 144 generated), %d failure(s)\n", destroyed_calls, failures - zero_failures);
+    printf("rbt_misuse_tests: %d calls with a destroyed handle (of 145 generated), %d failure(s)\n", destroyed_calls, failures - zero_failures);
 #elif _DEBUG
     printf("rbt_misuse_tests: calls with a destroyed handle skipped: under a sanitizer, whose heap reports the read of freed memory itself\n");
 #else
