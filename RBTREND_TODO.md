@@ -7711,7 +7711,7 @@ Card A92's mask adds two pipelines to it (`RBTREND_COMMAND_LIT_CASCADE_MASK`).
 
 ### 81. A batch's records written once, and a transient chunk not lost (card A124, decided 2026-12-23 with you: a)
 
-Owed, internal, no draft: `rbtrend_batch_next()` zeroes a record in mapped upload memory before its fields are written over it, out of order (`src/render/rbtrendbatch.cpp`): built on the stack and copied whole instead; and a span larger than a chunk moves `frame.current` past empty chunks in `rbtrend_transient_take()` (`src/render/rbtrendtransient.cpp`), one chunk more kept each such frame until `transient_memory_limit`: left where it was instead. Each test seen failing first.
+Owed, internal, no draft: `rbtrend_batch_next()` zeroes a record in mapped upload memory before its fields are written over it, out of order (`src/render/rbtrendbatch.cpp`): built on the stack and copied whole instead; and a span larger than a chunk moves `frame.current` past empty chunks in `rbtrend_transient_take()` (`src/render/rbtrendtransient.cpp`), one chunk more kept each such frame until `transient_memory_limit`: left where it was instead; and an ordinary span refused by the limit loses the current chunk's room the same way: a refused take changes nothing (the user's yes, the same day). Each test seen failing first.
 
 
 ## A pass's viewport and scissor (card S110, decided 2026-12-16 with the user: a)
