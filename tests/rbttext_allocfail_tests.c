@@ -22,9 +22,14 @@
 // glyph of two leaves (rbttext_varc_leaves.ttf) filled, then counted and
 // filled. A fill is whole, OK with no segments, no font, or out of memory
 // with every element all 0 or untouched, the 0s first; never OK with another
-// count. tests/rbtarchive_allocfail.h says how each platform's
-// allocations are failed; under a sanitizer the test reports itself
-// skipped.
+// count. Then a face's subset (card A112): a glyf and a CFF face's, each
+// warmed by one unfailed subset, then each allocation failed in turn (out
+// of memory, no font, or OK with the same bytes; the buffer untouched
+// otherwise; nothing left), a cold face's listed, and the refusals before
+// HarfBuzz runs (an id past the count, a CFF2 face, fsType 2, 65 levels
+// deep, the subroutine bomb's bound) shown to allocate nothing.
+// tests/rbtarchive_allocfail.h says how each platform's allocations are
+// failed; under a sanitizer the test reports itself skipped.
 //
 // Run with the tests' data folder (tests/data/rbttext) as its argument.
 //
@@ -442,6 +447,210 @@ static void run_outline(const char *name, const uint8_t *data, uint64_t size, bo
            (unsigned long long)cleared);
 }
 
+// ---- A face's subset (card A112) --------------------------------------------------
+
+#define SUBSET_FONT_CAPACITY 32768
+#define SUBSET_CAPACITY 65536
+#define SUBSET_MARK 0xA5
+
+typedef struct subset_font
+{
+    uint8_t data[SUBSET_FONT_CAPACITY];
+    uint64_t size;
+} subset_font;
+
+static subset_font subset_glyf, subset_cff, subset_bombs, subset_cff2, subset_deep, subset_forbidden;
+static uint8_t subset_whole[SUBSET_CAPACITY];
+static uint8_t subset_out[SUBSET_CAPACITY];
+static uint64_t subset_whole_size;
+
+static bool read_subset_font(const char *dir, const char *name, subset_font *out)
+{
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *file = fopen(path, "rb");
+    if (!file)
+        return false;
+    size_t size = fread(out->data, 1, sizeof(out->data), file);
+    fclose(file);
+    out->size = size;
+    return size > 0 && size < sizeof(out->data);
+}
+
+// Font A with its OS/2 fsType 2, patched in place (no checksum read it).
+static bool make_forbidden(void)
+{
+    const uint8_t *d = subset_glyf.data;
+    const uint32_t count = ((uint32_t)d[4] << 8) | d[5];
+    for (uint32_t i = 0; i < count && 12 + 16 * (uint64_t)i + 16 <= subset_glyf.size; i++)
+    {
+        const uint8_t *r = d + 12 + 16 * i;
+        if (memcmp(r, "OS/2", 4) != 0)
+            continue;
+        const uint32_t at = ((uint32_t)r[8] << 24) | ((uint32_t)r[9] << 16) | ((uint32_t)r[10] << 8) | r[11];
+        if (at + 10 > subset_glyf.size)
+            return false;
+        subset_forbidden = subset_glyf;
+        subset_forbidden.data[at + 8] = 0;
+        subset_forbidden.data[at + 9] = 2;
+        return true;
+    }
+    return false;
+}
+
+static rbttext_face open_subset_face(const subset_font *f)
+{
+    RBTTEXT_FACE_DESC d = outline_desc(false);
+    d.data = f->data;
+    d.data_size = f->size;
+    rbttext_face face = NULL;
+    CHECK(rbttext_face_create(&d, &face, NULL) == RBT_RESULT_OK);
+    return face;
+}
+
+// One subset written into subset_out, marked first.
+static RBT_RESULT write_subset(rbttext_face face, const uint32_t *glyphs, uint32_t count, uint64_t max_size,
+                               uint64_t *out_size)
+{
+    memset(subset_out, SUBSET_MARK, sizeof(subset_out));
+    return rbttext_face_write_subset(face, glyphs, count, max_size, subset_out, sizeof(subset_out), out_size, NULL);
+}
+
+static bool subset_out_marked(void)
+{
+    for (size_t i = 0; i < sizeof(subset_out); i++)
+    {
+        if (subset_out[i] != SUBSET_MARK)
+            return false;
+    }
+    return true;
+}
+
+// The subset of [glyphs] on a face warmed by one unfailed subset of them,
+// then failing each of its allocations in turn: out of memory, no font or
+// OK with the unfailed bytes, the buffer untouched but on OK, nothing left.
+// [first_out_of_memory]: the first allocation's failure is out of memory.
+static void run_subset(const char *name, const subset_font *f, const uint32_t *glyphs, uint32_t count,
+                       bool first_out_of_memory)
+{
+    rbttext_face face = open_subset_face(f);
+    if (!face)
+        return;
+    uint64_t size = 0;
+    CHECK(write_subset(face, glyphs, count, UINT64_MAX, &size) == RBT_RESULT_OK);
+    CHECK(size > 0 && size <= sizeof(subset_whole));
+    subset_whole_size = size;
+    memcpy(subset_whole, subset_out, sizeof(subset_whole));
+    alloc_fail_begin(0);
+    RBT_RESULT result = write_subset(face, glyphs, count, UINT64_MAX, &size);
+    alloc_fail_counts counts = alloc_fail_end();
+    CHECK(result == RBT_RESULT_OK && size == subset_whole_size);
+    CHECK(memcmp(subset_out, subset_whole, (size_t)subset_whole_size) == 0);
+    CHECK(counts.live == 0);
+    const uint64_t total = counts.made;
+    CHECK(total > 0);
+    uint64_t out_of_memory = 0, ok = 0, not_a_font = 0;
+    for (uint64_t n = 1; n <= total; n++)
+    {
+        alloc_fail_begin(n);
+        size = 1;
+        result = write_subset(face, glyphs, count, UINT64_MAX, &size);
+        counts = alloc_fail_end();
+        CHECK(counts.failed);
+        CHECK(counts.live == 0);
+        if (n == 1 && first_out_of_memory)
+            CHECK(result == RBT_RESULT_OUT_OF_MEMORY);
+        if (result == RBT_RESULT_OK && size == subset_whole_size &&
+            memcmp(subset_out, subset_whole, (size_t)size) == 0)
+            ok++;
+        else if (result == RBT_RESULT_OUT_OF_MEMORY && size == 0 && subset_out_marked())
+            out_of_memory++;
+        else if (result == RBT_RESULT_TEXT_NOT_A_FONT && size == 0 && subset_out_marked())
+            not_a_font++;
+        else
+        {
+            printf("FAIL %s: allocation %llu of %llu failed: result %d, size %llu of %llu%s\n", name,
+                   (unsigned long long)n, (unsigned long long)total, (int)result, (unsigned long long)size,
+                   (unsigned long long)subset_whole_size, subset_out_marked() ? "" : ", the buffer written");
+            failures++;
+        }
+    }
+    rbttext_face_destroy(face);
+    printf("  %s: %llu allocations of ours, each failed in turn: %llu out of memory, %llu OK without it, %llu no "
+           "font\n",
+           name, (unsigned long long)total, (unsigned long long)out_of_memory, (unsigned long long)ok,
+           (unsigned long long)not_a_font);
+}
+
+// A cold face's first subset, its allocations counted (the tables it loads
+// onto the face among them), not failed: listed.
+static void list_cold_subset(const char *name, const subset_font *f, const uint32_t *glyphs, uint32_t count)
+{
+    RBTTEXT_FACE_DESC d = outline_desc(false);
+    d.data = f->data;
+    d.data_size = f->size;
+    rbttext_face face = NULL;
+    CHECK(rbttext_face_create(&d, &face, NULL) == RBT_RESULT_OK);
+    if (!face)
+        return;
+    uint64_t size = 0;
+    alloc_fail_begin(0);
+    const RBT_RESULT result = write_subset(face, glyphs, count, UINT64_MAX, &size);
+    alloc_fail_counts counts = alloc_fail_end();
+    CHECK(result == RBT_RESULT_OK);
+    rbttext_face_destroy(face);
+    printf("  listed: %s on a cold face: %llu allocations of ours, %llu kept on the face until it is destroyed\n",
+           name, (unsigned long long)counts.made, (unsigned long long)counts.live);
+}
+
+// A refusal that makes no allocation, on a face warmed by one glyph's
+// outline (the tables and scratch HarfBuzz keeps on the face for a draw).
+static void check_subset_refusal(const char *name, const subset_font *f, const uint32_t *glyphs, uint32_t count,
+                                 uint64_t max_size, RBT_RESULT expected)
+{
+    rbttext_face face = open_subset_face(f);
+    if (!face)
+        return;
+    uint32_t segments = 0;
+    rbttext_face_get_glyph_outline(face, 0, UINT32_MAX, NULL, 0, &segments, NULL);
+    uint64_t size = 1;
+    alloc_fail_begin(0);
+    const RBT_RESULT result = write_subset(face, glyphs, count, max_size, &size);
+    alloc_fail_counts counts = alloc_fail_end();
+    rbttext_face_destroy(face);
+    if (result != expected || counts.made != 0 || !subset_out_marked())
+    {
+        printf("FAIL %s: expected %d with no allocation; got %d with %llu allocations of ours%s\n", name,
+               (int)expected, (int)result, (unsigned long long)counts.made,
+               subset_out_marked() ? "" : ", the buffer written");
+        failures++;
+    }
+    else
+        printf("  %s: refused, no allocation of ours\n", name);
+}
+
+static void run_subsets(void)
+{
+    const uint32_t glyf_glyphs[2] = {2, 7}; // font A's 'a' and 'A'
+    const uint32_t cff_glyphs[3] = {1, 2, 4}; // A, e and eacute
+    run_subset("a glyf face's subset", &subset_glyf, glyf_glyphs, 2, true);
+    run_subset("a CFF face's subset", &subset_cff, cff_glyphs, 3, false);
+    list_cold_subset("a glyf face's subset", &subset_glyf, glyf_glyphs, 2);
+    list_cold_subset("a CFF face's subset", &subset_cff, cff_glyphs, 3);
+    const uint32_t past[1] = {9};
+    check_subset_refusal("an id past the count", &subset_glyf, past, 1, UINT64_MAX, RBT_RESULT_NOT_FOUND);
+    const uint32_t one[1] = {1};
+    check_subset_refusal("a CFF2 face", &subset_cff2, one, 1, UINT64_MAX, RBT_RESULT_UNSUPPORTED);
+    check_subset_refusal("fsType 2", &subset_forbidden, glyf_glyphs, 2, UINT64_MAX,
+                         RBT_RESULT_TEXT_EMBEDDING_FORBIDDEN);
+    const uint32_t top[1] = {66};
+    check_subset_refusal("65 levels deep", &subset_deep, top, 1, UINT64_MAX, RBT_RESULT_TEXT_NOT_A_FONT);
+    static uint32_t lines[1000];
+    for (uint32_t i = 0; i < 1000; i++)
+        lines[i] = 4 + i;
+    check_subset_refusal("the subroutine bomb at 16 MiB", &subset_bombs, lines, 1000, 16u << 20, RBT_RESULT_LIMIT);
+}
+
 // ---- Running them -----------------------------------------------------------------
 
 typedef RBT_RESULT (*path_fn)(void);
@@ -540,6 +749,15 @@ int main(int argc, char **argv)
         printf("FAIL: the tests' data folder wasn't given, or its variable, edges or VARC leaves font wasn't read\n");
         return 1;
     }
+    if (!read_subset_font(argv[1], "rbttext_test_a.ttf", &subset_glyf) ||
+        !read_subset_font(argv[1], "rbttext_subset_cff.otf", &subset_cff) ||
+        !read_subset_font(argv[1], "rbttext_subset_cff_bombs.otf", &subset_bombs) ||
+        !read_subset_font(argv[1], "rbttext_test_cff2.otf", &subset_cff2) ||
+        !read_subset_font(argv[1], "rbttext_subset_deep_65.ttf", &subset_deep) || !make_forbidden())
+    {
+        printf("FAIL: the subset tests' fonts weren't read\n");
+        return 1;
+    }
     if (!alloc_fail_prepare((const void *)(uintptr_t)&run_path))
     {
         printf("FAIL: the test executable's image wasn't found\n");
@@ -554,6 +772,7 @@ int main(int argc, char **argv)
     run_outline("the variable 'a''s outline filled", font, font_size, false, false);
     run_outline("a VARC glyph's outline filled", leaves_font, leaves_font_size, false, true);
     run_outline("a VARC glyph's outline counted, then filled", leaves_font, leaves_font_size, true, true);
+    run_subsets();
     if (failures)
     {
         printf("%d check(s) failed\n", failures);

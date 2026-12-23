@@ -96,6 +96,7 @@ add_library(rabbittus STATIC
         src/text/rbttext_cadfonts.cpp
         src/text/rbttext_layout.cpp
         src/text/rbttext_atlas.cpp
+        src/text/rbttext_subset.cpp
         src/jobs/rbtjobs.cpp
         src/rbtoverlap.hpp
         src/rbtstale.hpp
@@ -506,16 +507,26 @@ target_link_libraries(rabbittus PRIVATE eqstd)
 # decision, with the tests' expected values checked again. Each is built
 # with floating-point contraction off, as RbtMath's polygons are.
 #
-# HarfBuzz 14.6.0 (MIT): shaping, and glyph outlines through its draw
-# callbacks, so FreeType isn't needed. Its one-file amalgamation, with no
-# optional dependency (no FreeType, GLib, ICU or CoreText): its own Unicode
-# data, the same on every platform.
+# HarfBuzz 14.6.0 (MIT): shaping, glyph outlines through its draw callbacks
+# (so FreeType isn't needed) and a face's subset (card A112). Its one-file
+# amalgamation of the subsetter, harfbuzz-subset.cc, which holds every source
+# harfbuzz.cc does but the platform and optional backends this build never
+# compiles, plus the subsetter's (both can't be compiled: every symbol would
+# be defined twice), with no optional dependency (no FreeType, GLib, ICU or
+# CoreText): its own Unicode data, the same on every platform. Compiled from
+# a changed copy of its src/ in the build directory, nine changes named in
+# cmake/rbttext_harfbuzz_changes.cmake, configure failing where one no
+# longer applies; the fetched tree is never edited. The copy is also the
+# include directory, so rbttext_subset.cpp reads the code it calls.
 declare_vendored_or_fetch_sources(harfbuzz harfbuzz
         https://github.com/harfbuzz/harfbuzz.git 14.6.0
-        src/harfbuzz.cc)
+        src/harfbuzz-subset.cc)
 FetchContent_MakeAvailable(harfbuzz)
-add_library(rbttext_harfbuzz STATIC ${harfbuzz_SOURCE_DIR}/src/harfbuzz.cc)
-target_include_directories(rbttext_harfbuzz PUBLIC ${harfbuzz_SOURCE_DIR}/src)
+include(cmake/rbttext_harfbuzz_changes.cmake)
+set(RBTTEXT_HARFBUZZ_COPY ${CMAKE_CURRENT_BINARY_DIR}/rbttext_harfbuzz/src)
+rbttext_harfbuzz_changed_copy(${harfbuzz_SOURCE_DIR} ${RBTTEXT_HARFBUZZ_COPY})
+add_library(rbttext_harfbuzz STATIC ${RBTTEXT_HARFBUZZ_COPY}/harfbuzz-subset.cc)
+target_include_directories(rbttext_harfbuzz PUBLIC ${RBTTEXT_HARFBUZZ_COPY})
 set_target_properties(rbttext_harfbuzz PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17)
 target_link_libraries(rabbittus PRIVATE rbttext_harfbuzz)
 # HarfBuzz's work budget for one glyph's drawing (hb-limits.hh's
@@ -851,7 +862,7 @@ rabbittus_no_contract(
                 src/math/rbtmathbvh.cpp src/math/rbtmathmedium.cpp src/math/rbtmathfog.cpp
                 src/math/rbtmathclouds.cpp
                 src/text/rbttext.cpp src/text/rbttext_layout.cpp src/text/rbttext_atlas.cpp
-                src/text/rbttext_cadfonts.cpp
+                src/text/rbttext_cadfonts.cpp src/text/rbttext_subset.cpp
                 src/render/rbtrendlit.cpp)
 
 if (NOT MSVC)
@@ -966,6 +977,10 @@ if (RABBITTUS_BUILD_TESTS)
     # Release: built, not registered.
     add_executable(rbttext_outline_bench tests/rbttext_outline_bench.c)
     target_link_libraries(rbttext_outline_bench PRIVATE rabbittus)
+    # What a face's subset costs (card A112), measured by hand in Release:
+    # built, not registered.
+    add_executable(rbttext_bench tests/rbttext_bench.c)
+    target_link_libraries(rbttext_bench PRIVATE rabbittus)
     # RbtJobs' contract (card L12): the scheduler check, serial runs and the
     # reference pool, which starts threads; run under -tsan too.
     # The Debug builds' overlap check every module opens its calls with

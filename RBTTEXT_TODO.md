@@ -598,6 +598,10 @@ repo's `DECISIONS.md` sets it.
   glyph whose points aren't finite; now refused as `INVALID_ARGUMENT`
   (`regressions/rbttext_fuzz/varc_not_finite.bin`; card A114 changes the code).
   A one-point contour is kept as the line of no length HarfBuzz draws for it.
+  Its `@warning` gained, 2026-12-23 with A112's build (your yes at its
+  review), that after an allocation of HarfBuzz's fails a VARC glyph with
+  axes can come back `RBT_RESULT_OK` with its later parts missing, on every
+  later draw of that face.
   Not verified yet: the Mac (macOS and iOS, `rabbittus-macos-metal`; the
   outline CRC compared there first) and Windows (MSVC), at their port passes.
   Draft: `drafts/built/rbttext_glyph_outline_draft.h`, version 7, **approved by you
@@ -611,9 +615,29 @@ repo's `DECISIONS.md` sets it.
   with the user): the glyphs a caller names and those their composites reach,
   as a new glyf or CFF sfnt, with ids kept, no hinting and a fixed list of
   tables; a face whose `fsType` forbids it is refused.
-  Draft: `rbttext_face_subset_draft.h`, version 5, **approved by you
+  **Built on the Fedora desktop 2026-12-23** (`src/text/rbttext_subset.cpp`; the
+  workspace's `prompts/owed_builds_23_a112_record.md`): `rbttext_face_write_subset()`
+  and `RBT_RESULT_TEXT_EMBEDDING_FORBIDDEN` (6003), additions only. HarfBuzz is
+  compiled from a changed copy of `harfbuzz-subset.cc` made at configure
+  (`cmake/rbttext_harfbuzz_changes.cmake`): nine changes, each checked to still
+  apply, so a new pin rereads them. Debug and Release with gcc and clang, the
+  same subset CRCs from both; ASan, TSan and the fuzz (900 s) clean.
+  Release, `rbttext_bench`, medians of 11: 100 glyphs of a large TrueType font in
+  1.5 ms, of a large CFF font in 1.4 ms (each subset made twice). The library
+  carries the subsetter: Release `librbttext_harfbuzz.a` 2.1 to 4.4 MB. Beside
+  it gcc inlines HarfBuzz's glyph reading less: an outline counted 5% slower,
+  one refused at the whole budget 7%, filled ones 9 to 17% faster.
+  Beside the draft, by cards of its build (the workspace's `DECISIONS.md`):
+  the CFF bound counts 5 bytes an operand from 256 units (BOT1-1); the subset
+  is made twice and refused `OUT_OF_MEMORY` where the two differ (BOT1-2); the
+  copy's changes 5 to 9 (BOT1-3 to BOT1-6). BOT1-5's also ends a race in the
+  first draws of two CFF2 faces on two threads, there before this call.
+  Not verified yet: the Mac (macOS and iOS, `rabbittus-macos-metal`; the six
+  subset CRCs compared there first, then Core Text and PDFKit reading the
+  outputs) and Windows (MSVC; DirectWrite and Edge reading them), at their
+  port passes.
+  Draft: `drafts/built/rbttext_face_subset_draft.h`, version 5, **approved by you
   2026-12-22** as written, Q1, Q2, Q4, Q5 and Q6 as recommended, SHA-256 with
   carriage returns removed (card X23)
   `5d65878a35f8c89be3267c7451890c7e153388a6379b39e50e9bc9a508080b8b`
-  (card A117; the workspace's `prompts/owed_drafts_16_a112_record.md`). Not
-  built: after A111, a CID-keyed CFF1 source measured first (Q5).
+  (card A117; the workspace's `prompts/owed_drafts_16_a112_record.md`).

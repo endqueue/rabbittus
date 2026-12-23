@@ -40,7 +40,73 @@ struct outline_path
     float start_y;
     bool drawn;      // the open contour has a segment, so its MOVE is written
     bool not_finite; // a coordinate drawn is not finite
+    // The subset's bound (rbttext_draw_bound(), card A112): each segment
+    // summed at its Type 2 size in [bytes] from [pen], the last point
+    // summed, nothing stored.
+    bool bound;
+    uint64_t bytes;
+    double pen_x;
+    double pen_y;
 };
+
+// The bound's sizes (rbttext_subset.cpp, step 2a): a Type 2 operand of an
+// integer within 107, 1131 or 32767 takes 1, 2 or 3 bytes, any other 5
+// (Adobe TN 5177, "Charstring Number Encoding"); a segment or a contour's
+// move 4 for its operator (an escape, a flex's fd), a move's coordinates 5
+// each: the flattened move's delta is from Type 2's pen, the last point the
+// charstring named, which the draw, closing back to the contour's start,
+// doesn't show.
+static const uint64_t BOUND_OPERATOR_BYTES = 4;
+static const uint64_t BOUND_FRACTION_BYTES = 5;
+// A charstring's numbers are 16.16, and a float holds 24 bits: from 256 on,
+// a point's fraction may be rounded away, and an operand to or from it look
+// like the integer it isn't (card BOT1-1).
+static const double BOUND_EXACT_BELOW = 256.0;
+// One interpreted operation, each of which HarfBuzz's budget counts, writes a
+// number of 5 bytes at most, or an operator of 2 (a call or a hint, nothing).
+static const uint64_t BOUND_OPERATION_BYTES = 5;
+
+// The size of the operand from [from] to [to], one axis of two points drawn.
+static uint64_t operand_bytes(double from, double to)
+{
+    if (!(fabs(from) < BOUND_EXACT_BELOW) || !(fabs(to) < BOUND_EXACT_BELOW))
+        return BOUND_FRACTION_BYTES;
+    const double delta = to - from;
+    if (delta != floor(delta) || !(fabs(delta) <= 32767.0))
+        return BOUND_FRACTION_BYTES;
+    const double size = fabs(delta);
+    return size <= 107.0 ? 1 : size <= 1131.0 ? 2 : 3;
+}
+
+// The bytes [segment] adds to the bound, the pen moved to its end.
+static uint64_t bound_bytes(outline_path *path, const RBTTEXT_OUTLINE_SEGMENT &segment)
+{
+    uint64_t bytes = BOUND_OPERATOR_BYTES;
+    double x = path->pen_x, y = path->pen_y;
+    switch (segment.kind)
+    {
+    case RBTTEXT_OUTLINE_SEGMENT_KIND_MOVE:
+        bytes += 2 * BOUND_FRACTION_BYTES;
+        break;
+    case RBTTEXT_OUTLINE_SEGMENT_KIND_LINE:
+        bytes += operand_bytes(x, segment.x) + operand_bytes(y, segment.y);
+        break;
+    case RBTTEXT_OUTLINE_SEGMENT_KIND_QUADRATIC:
+        bytes += operand_bytes(x, segment.x1) + operand_bytes(y, segment.y1);
+        bytes += operand_bytes(segment.x1, segment.x) + operand_bytes(segment.y1, segment.y);
+        break;
+    case RBTTEXT_OUTLINE_SEGMENT_KIND_CUBIC:
+        bytes += operand_bytes(x, segment.x1) + operand_bytes(y, segment.y1);
+        bytes += operand_bytes(segment.x1, segment.x2) + operand_bytes(segment.y1, segment.y2);
+        bytes += operand_bytes(segment.x2, segment.x) + operand_bytes(segment.y2, segment.y);
+        break;
+    default: // CLOSE: Type 2 closes a contour by the next move, or endchar
+        return 0;
+    }
+    path->pen_x = segment.x;
+    path->pen_y = segment.y;
+    return bytes;
+}
 
 // What the draw callbacks build: with [path], the outline as a path, the
 // shape's fields unused; else a shape in em units, y up, its edges
@@ -135,6 +201,8 @@ static void path_add(outline_builder *b, const RBTTEXT_OUTLINE_SEGMENT &segment)
     }
     if (path->segments && path->count < path->room)
         path->segments[path->count] = segment;
+    if (path->bound)
+        path->bytes += bound_bytes(path, segment);
     path->count++;
 }
 
@@ -378,6 +446,28 @@ static path_draw_result draw_path(rbttext_face face, uint32_t glyph, uint32_t ma
     out.refused = builder.refused;
     out.spent = !builder.refused && builder.budget <= 0;
     out.not_finite = path.not_finite;
+    return out;
+}
+
+rbttext_bound_draw rbttext_draw_bound(rbttext_face face, uint32_t glyph)
+{
+    outline_path path = {};
+    path.max_segments = UINT32_MAX - 1;
+    path.bound = true;
+    outline_builder builder = {};
+    builder.path = &path;
+    builder.budget = GLYPH_BUDGET;
+    rbttext_bound_draw out = {};
+    out.drawn = hb_font_draw_glyph_or_fail(face->font, glyph, face->draw, &builder) != 0;
+    if (builder.open)
+        path_close(&builder);
+    out.spent = builder.refused || builder.budget <= 0;
+    // The larger of the two: the segments', and every operation's, which also
+    // covers what draws nothing and is written all the same (operands an
+    // operator leaves over, a seac's own, an empty glyph's width).
+    const uint64_t operations = (uint64_t)(GLYPH_BUDGET - (out.spent ? 0 : builder.budget));
+    const uint64_t operation_bytes = BOUND_OPERATION_BYTES * operations;
+    out.bytes = path.bytes > operation_bytes ? path.bytes : operation_bytes;
     return out;
 }
 

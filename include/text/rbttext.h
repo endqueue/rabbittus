@@ -19,7 +19,9 @@ extern "C" {
  * and a width go in; glyph ids, positions, source byte ranges and boxes come
  * out, and for the glyphs a multi-channel signed distance field atlas
  * (MTSDF) to draw them from, or their outlines as contours of lines and
- * curves, or for a single-stroke face the strokes as line segments.
+ * curves, or for a single-stroke face the strokes as line segments. For an
+ * outline face it also writes a subset of the font, the glyphs a caller
+ * names, as a new font (rbttext_face_write_subset()).
  *
  * What it holds, each an object the caller creates and passes in:
  *   - Faces (#rbttext_face): an OpenType or TrueType font made from bytes the
@@ -76,8 +78,9 @@ extern "C" {
  * change after they are created, so the calls that only read them may
  * overlap each other, from any number of threads - building layouts (each
  * on its own layout), generating glyphs with rbttext_generate_glyph(),
- * taking their outlines with rbttext_face_get_glyph_outline(), inserting
- * into atlases (each its own) and the face and chain getters.
+ * taking their outlines with rbttext_face_get_glyph_outline(), writing a
+ * face's subset (rbttext_face_write_subset()), inserting into atlases (each
+ * its own) and the face and chain getters.
  * None of them may overlap the destroy of a face or chain they read. Each
  * call that may is marked. rbttext_generate_glyph() is the expensive call
  * and takes no layout or atlas, so a caller can spread generation over its
@@ -102,20 +105,26 @@ extern "C" {
  *     `max_faces`, `max_tables`, `max_glyphs`, `max_axes`, `max_points`,
  *     `max_steps`): the caller's bound or the build's, compared with what
  *     the file lays out or what reading it makes, so it is told apart from
- *     RBT_RESULT_TEXT_NOT_A_FONT.
+ *     RBT_RESULT_TEXT_NOT_A_FONT; a subset past its `max_size`.
  *   - RBT_RESULT_CORRUPT_DATA: saved atlas bytes that fail their checksum.
  *   - RBT_RESULT_UNSUPPORTED: saved atlas bytes in a format version this
  *     build doesn't read; a font container or outline kind Rabbittus Text
  *     doesn't read (dfont, 'typ1'; an SHX big font); a glyph given only as
- *     a bitmap or colour layers, where its outline is asked for.
+ *     a bitmap or colour layers, where its outline is asked for; a face a
+ *     subset can't be made of (no glyf or CFF outlines, both, a VARC or
+ *     CFF2 table).
  *   - RBT_RESULT_OUT_OF_MEMORY: an allocation failed; nothing the call
  *     made is left behind; for rbttext_face_get_glyph_outline(), also a
  *     fill whose two draws differ (an allocation HarfBuzz failed without
- *     saying so), which may leave the caller's array's first elements 0.
+ *     saying so), which may leave the caller's array's first elements 0; for
+ *     rbttext_face_write_subset(), also two makings of the subset that
+ *     differ, for the same reason, with nothing written.
  * Of the RBT_RESULT_TEXT_* codes (rbtcore.h), RBT_RESULT_TEXT_NOT_A_FONT is
  * bytes that aren't a font the call reads, or one too broken to read; for
  * an outline, also HarfBuzz's allocation failing inside its draw, and where
- * it failed loading a table of the face, every later outline of the face.
+ * it failed loading a table of the face, every later outline of the face;
+ * for a subset, also a font HarfBuzz's subsetter fails on, or an allocation
+ * failing inside it.
  *
  * @par Error messages
  * Every call that can fail for a reason worth a sentence takes an
@@ -844,7 +853,9 @@ typedef struct RBTTEXT_OUTLINE_SEGMENT {
  * header, is RBT_RESULT_OK with no segments. HarfBuzz's allocation failing
  * inside a draw may show as RBT_RESULT_TEXT_NOT_A_FONT, and where it fails
  * loading one of the face's tables, every later outline of the face is that
- * code.
+ * code. After an allocation of HarfBuzz's fails, a VARC glyph with axes can
+ * come back RBT_RESULT_OK with its later parts missing, on every later draw
+ * of that face.
  *
  * The same face and glyph give the same segments on every platform, as
  * rbttext_generate_glyph()'s pixels.
@@ -902,6 +913,115 @@ typedef struct RBTTEXT_OUTLINE_SEGMENT {
 RBT_RESULT rbttext_face_get_glyph_outline(rbttext_face face, uint32_t glyph, uint32_t max_segments,
                                           RBTTEXT_OUTLINE_SEGMENT *segments, uint32_t capacity, uint32_t *out_count,
                                           RBTTEXT_ERROR *out_error);
+
+/**
+ * @brief Writes a subset of an outline face as a new font: the glyphs
+ * named, `.notdef`, and every glyph their composites reach, with their ids
+ * kept, no hinting and a fixed list of tables.
+ *
+ * The output is one sfnt (TrueType `glyf` or CFF outlines, as the face's
+ * are), whose tables are `head`, `hhea`, `hmtx`, `maxp`, `loca` and `glyf`
+ * or `CFF `, `post` (version 3) and `OS/2` (with the face's `fsType`), each
+ * only where the face has it, and nothing else: no character map, names,
+ * layout, colour, bitmap, hinting or variation table, and no glyph
+ * instructions, CFF hints or subroutines. Each kept glyph has its id in
+ * the face, every other id below the highest kept one is empty, so the
+ * output has the highest kept id + 1 glyphs; a CID-keyed CFF's CIDs equal
+ * its ids. A variable face is written as its instance at the face's
+ * variations, a static font (glyf points rounded to integers, its
+ * advances the subsetter's). A collection's face is written as a font of
+ * its own. A glyf `.notdef`'s outline is kept only when @p glyphs names 0
+ * or a kept composite does, else it is empty; a CFF `.notdef` keeps its
+ * outline.
+ *
+ * The same face (its bytes, collection index and variations) and the same
+ * set of ids give the same bytes on every platform; the order of
+ * @p glyphs and its repeats don't matter.
+ *
+ * Refused before anything is made, as RBT_RESULT_TEXT_EMBEDDING_FORBIDDEN:
+ * a face whose OS/2 `fsType` sets bit 1 (0x0002) with neither bit 2
+ * (0x0004) nor bit 3 (0x0008), or sets 0x0100 or 0x0200. Which of the
+ * others a use allows is the caller's reading of the font's licence.
+ *
+ * With @p capacity 0 (@p buffer then may be NULL), only gives the size.
+ * Each call makes the subset twice and compares the two (the @warning);
+ * nothing is written on any refusal.
+ * Refusals are found in this order: the arguments in parameter order, the
+ * glyph ids, the face's tables and embedding bits, the composites (nesting,
+ * ids), a CFF face's draws and bound against @p max_size, the request's
+ * allocation, the subset itself, its `post`, its two makings differing, its
+ * tables, @p max_size, @p capacity.
+ *
+ * @warning HarfBuzz's subsetter reports every failure alike, so an
+ * allocation failing inside it is RBT_RESULT_TEXT_NOT_A_FONT, as a font it
+ * can't subset is; and some it doesn't report, leaving a table of its output
+ * empty, short or missing. Two makings that differ are therefore refused as
+ * RBT_RESULT_OUT_OF_MEMORY; only memory running short at the same point of
+ * both can still give RBT_RESULT_OK with such a table. Its working memory is
+ * bounded only through @p max_size: a CFF face's glyphs are drawn first and
+ * refused as RBT_RESULT_LIMIT where their bound passes it, so a call's time
+ * grows with the glyphs kept, each drawn within the budget a glyph is drawn
+ * within (rbttext.h, "Results"). HarfBuzz keeps the tables it loads and its
+ * drawing scratch on the face until it is destroyed; one of those loads
+ * failing for memory leaves that table absent for the face's life, and the
+ * face's later subsets may differ.
+ *
+ * Allocates nothing of Rabbittus Text's. HarfBuzz allocates its working
+ * memory and the output from the C heap, and frees them before the call
+ * returns, but for what it keeps on the face (the @warning).
+ *
+ * Thread: only reads the face; may overlap any other call that only reads
+ * it, from any thread, this one included.
+ *
+ * @param[in]  face        An outline face.
+ * @param[in]  glyphs      The glyph ids to keep, each below the face's
+ *                         `glyph_count`, in any order, repeats allowed.
+ *                         Borrowed for the call. Never NULL.
+ * @param[in]  count       How many @p glyphs there are: not 0.
+ * @param[in]  max_size    The most bytes the output may have: not 0;
+ *                         UINT64_MAX for no cap (an sfnt can't pass
+ *                         4 GiB). A CFF face is checked first against
+ *                         an estimate never below its output, so it may
+ *                         be refused at a size its output would fit.
+ * @param[out] buffer      Receives the font. May be NULL when @p capacity
+ *                         is 0.
+ * @param[in]  capacity    The size of @p buffer in bytes: 0 to only give
+ *                         the size; else at least the size, or
+ *                         RBT_RESULT_LIMIT.
+ * @param[out] out_size    The output's size in bytes; on a refusal, as
+ *                         @return says. Never NULL.
+ * @param[out] out_error   Why it failed, when it did. May be NULL.
+ *
+ * @return RBT_RESULT_OK, @p out_size the size; RBT_RESULT_INVALID_ARGUMENT
+ *         for a NULL @p face, a stroke face, a NULL @p glyphs, a
+ *         @p count of 0, a @p max_size of 0, a NULL @p buffer with a
+ *         @p capacity above 0, or a NULL @p out_size;
+ *         RBT_RESULT_NOT_FOUND if a glyph id is at or past the face's
+ *         `glyph_count`; RBT_RESULT_UNSUPPORTED if the face has no glyf or
+ *         CFF outlines, or both, or has a VARC or CFF2 table, or the
+ *         output holds a table off the list;
+ *         RBT_RESULT_TEXT_EMBEDDING_FORBIDDEN as above;
+ *         RBT_RESULT_TEXT_NOT_A_FONT if the face's OS/2 table is shorter
+ *         than its version's, a composite nests past 64 levels or names
+ *         a glyph at or past `glyph_count`, a CFF glyph fails to draw,
+ *         HarfBuzz can't subset the face, or its output lacks a table the
+ *         font needs; RBT_RESULT_LIMIT with @p out_size 0 if a CFF glyph's
+ *         drawing ran out the work budget a glyph is drawn within
+ *         (rbttext.h, "Results"), with @p out_size UINT64_MAX if a CFF
+ *         face's bound or the output is over @p max_size, or with
+ *         @p out_size the size if @p capacity is above 0 and below it; or
+ *         RBT_RESULT_OUT_OF_MEMORY if the call's own request to HarfBuzz,
+ *         the `post` it adds or the output's bytes can't be allocated, or
+ *         two makings of the subset differ. On every result but
+ *         RBT_RESULT_OK, @p buffer is untouched; @p out_size, when not
+ *         NULL, is 0 unless said otherwise here.
+ *
+ * @see rbttext_face_get_glyph_outline() for a glyph as paths,
+ * where a face's embedding bits refuse a subset.
+ */
+RBT_RESULT rbttext_face_write_subset(rbttext_face face, const uint32_t *glyphs, uint32_t count,
+                                     uint64_t max_size, void *buffer, uint64_t capacity, uint64_t *out_size,
+                                     RBTTEXT_ERROR *out_error);
 
 /**
  * @brief Destroys a face.

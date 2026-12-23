@@ -395,6 +395,7 @@ const RBT_RESULT_STRUCT_WRONG_TYPE = 9
 const RBT_RESULT_SYNC_ADDRESS_IN_USE = 2001
 const RBT_RESULT_SYNC_NOT_CONNECTED = 2002
 const RBT_RESULT_TEXT_ATLAS_MISMATCH = 6002
+const RBT_RESULT_TEXT_EMBEDDING_FORBIDDEN = 6003
 const RBT_RESULT_TEXT_NOT_A_FONT = 6001
 const RBT_RESULT_TIMEOUT = 12
 const RBT_RESULT_UNSUPPORTED = 7
@@ -954,6 +955,7 @@ fn rbttext_face_get_axis_count uint32_t (rbttext_face)
 fn rbttext_face_get_glyph_outline RBT_RESULT (rbttext_face, uint32_t, uint32_t, RBTTEXT_OUTLINE_SEGMENT *, uint32_t, uint32_t *, RBTTEXT_ERROR *)
 fn rbttext_face_get_glyph_strokes RBT_RESULT (rbttext_face, uint32_t, const RbtVec2 **, uint32_t *, const RBTTEXT_STROKE_POLYLINE **, uint32_t *)
 fn rbttext_face_get_metrics RBT_RESULT (rbttext_face, RBTTEXT_FACE_METRICS *)
+fn rbttext_face_write_subset RBT_RESULT (rbttext_face, const uint32_t *, uint32_t, uint64_t, void *, uint64_t, uint64_t *, RBTTEXT_ERROR *)
 fn rbttext_generate_glyph RBT_RESULT (const RBTTEXT_GLYPH_GENERATE_DESC *, void *, uint64_t, RBTTEXT_GLYPH_IMAGE *, RBTTEXT_ERROR *)
 fn rbttext_layout_build RBT_RESULT (rbttext_layout, const RBTTEXT_LAYOUT_DESC *, RBTTEXT_ERROR *)
 fn rbttext_layout_create RBT_RESULT (rbttext_layout *)

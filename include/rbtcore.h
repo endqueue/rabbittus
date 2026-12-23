@@ -243,11 +243,16 @@ typedef enum RBT_RESULT RBT_ENUM_BASE {
 	/* Rabbittus Text (text/rbttext.h) */
 
 	/** Bytes that aren't a font in the format the call reads (OpenType or
-	 * TrueType, or a Hershey, LFF or SHX font), or one too broken to read. */
+	 * TrueType, or a Hershey, LFF or SHX font), or one too broken to read,
+	 * or one HarfBuzz's subsetter can't subset within its limits or memory. */
 	RBT_RESULT_TEXT_NOT_A_FONT = 6001,
 	/** Saved atlas bytes made with other settings, other faces or another
 	 * version of the glyph generator: well formed, but not this atlas. */
 	RBT_RESULT_TEXT_ATLAS_MISMATCH = 6002,
+	/** A font whose own embedding bits (OpenType's OS/2 `fsType`) forbid
+	 * what the call would write: a subset of its outlines. Nothing is
+	 * written; the font's outlines are still readable another way. */
+	RBT_RESULT_TEXT_EMBEDDING_FORBIDDEN = 6003,
 } RBT_RESULT;
 
 /**
