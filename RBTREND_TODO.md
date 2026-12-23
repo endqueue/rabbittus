@@ -7657,6 +7657,10 @@ Decided yes, after card S99: a draft for Rend to report a submission the GPU fai
 
 Decided yes, after card S100: a draft allowing shader modules and pipelines to be created on another thread than the one drawing, tested under TSan. Approved as a draft before it is built (card X21).
 
+Drafted 2026-12-22, for approval: `rbtrend_concurrent_pipelines_draft.h` version 5 (binding layouts and samplers in, as decided with you 2026-12-22), SHA-256 with carriage returns removed `c937968fd81b82ba7311963aa87b699aa45c19abefe16912340c692f56dc9c02`; review card A118; record `../prompts/owed_drafts_19_a88_record.md`.
+
+**Approved by you 2026-12-22**, version 5 as written (card A118), its questions answered as recommended (the record's "For the user"). Built after card S100. Every session building it checks the SHA-256 above first and stops on a mismatch. Binding sets and materials off the instance's caller: card A119.
+
 ### 75. The path tracer reads opacity, transmission and textures (card A90, decided 2026-12-01 with you: as recommended)
 
 Decided yes: a draft of its own; until it lands the tracer stays opaque and untextured, and a caller says so. Approved as a draft before it is built (card X21).
