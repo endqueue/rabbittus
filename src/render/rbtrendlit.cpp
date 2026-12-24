@@ -1423,6 +1423,7 @@ RBT_RESULT rbtrend_lit_get_shader(rbtrend_instance instance, RBTREND_LIT_SHADER 
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is NULL");
 	if (RBT_STALE(instance, "rbtrend_lit_get_shader", "instance"))
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is destroyed");
+	RBTREND_ENTER(instance, "rbtrend_lit_get_shader");
 	if (shader > RBTREND_LIT_SHADER_LAYERED_SURFACE_REFLECT_FRAGMENT)
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "%u is not an RBTREND_LIT_SHADER", shader);
 	if (!out_shader)
@@ -1499,6 +1500,7 @@ static RBT_RESULT rbtrend_lit_layout_result(
 		return rbtrend_fail(error, RBT_RESULT_INVALID_ARGUMENT, "instance is NULL");
 	if (RBT_STALE(instance, who, "instance"))
 		return rbtrend_fail(error, RBT_RESULT_INVALID_ARGUMENT, "instance is destroyed");
+	RBTREND_ENTER(instance, who);
 	if (!out_layout)
 		return rbtrend_fail(error, RBT_RESULT_INVALID_ARGUMENT, "out_layout is NULL");
 	*out_layout = make(instance);

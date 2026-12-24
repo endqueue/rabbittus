@@ -339,20 +339,41 @@ RBT_RESULT rbtrend_fail_cr(RBTREND_ERROR *error, CR_RESULT sr, const char *forma
 RBT_RESULT rbtrend_instance_reserve_release(
     rbtrend_instance instance,
     uint32_t count) {
-	std::lock_guard<std::mutex> lock(instance->release_mutex);
-	const size_t needed = instance->release_queue.size() + instance->release_promised + count;
-	if (instance->release_queue.capacity() < needed) {
-		// Doubling, so a run of creates grows it a logarithmic number of
-		// times, as push_back would.
-		const size_t doubled = instance->release_queue.capacity() * 2;
+	// The queue grows into storage allocated with the lock let go, since the
+	// thread that draws takes it to submit and to collect: under it, only what
+	// still waits is copied. After the swap this is the old storage, freed
+	// once the lock has gone.
+	std::vector<rbtrend_instance_t::release_entry> grown;
+	for (;;) {
+		size_t wanted = 0;
+		{
+			std::lock_guard<std::mutex> lock(instance->release_mutex);
+			std::vector<rbtrend_instance_t::release_entry> &queue = instance->release_queue;
+			const size_t promised = instance->release_promised + count;
+			const size_t waiting  = queue.size() - instance->release_head;
+			if (queue.capacity() < queue.size() + promised && grown.capacity() >= waiting + promised) {
+				// Has the room already: allocates nothing.
+				grown.assign(queue.begin() + (std::ptrdiff_t)instance->release_head, queue.end());
+				queue.swap(grown);
+				instance->release_head = 0;
+			}
+			if (queue.capacity() >= queue.size() + promised) {
+				instance->release_promised = promised;
+				return RBT_RESULT_OK;
+			}
+			// Doubling, so a run of creates grows it a logarithmic number of
+			// times, as push_back would.
+			const size_t needed  = queue.size() + promised;
+			const size_t doubled = queue.capacity() * 2;
+			wanted               = needed > doubled ? needed : doubled;
+		}
+		// Asked for again if other threads' creates took the room meanwhile.
 		try {
-			instance->release_queue.reserve(needed > doubled ? needed : doubled);
+			grown.reserve(wanted);
 		} catch (const std::bad_alloc &) {
 			return RBT_RESULT_OUT_OF_MEMORY;
 		}
 	}
-	instance->release_promised += count;
-	return RBT_RESULT_OK;
 }
 
 void rbtrend_instance_unreserve_release(
@@ -614,7 +635,13 @@ void rbtrend_instance_destroy(rbtrend_instance instance) {
 		// be done with all of it first.
 		// A wait that fails (a lost device) has nothing left to wait for:
 		// what the device won't run, it won't read.
-		(void)rbtrend_instance_wait_serial(instance, instance->submit_serial.load(), UINT64_MAX);
+		{
+			// A create still running on another thread is reported, in Debug,
+			// while this waits. Closed before the destructor: it writes the
+			// guard, which goes with the instance.
+			RBTREND_ENTER_MAKING(instance, RBT_ROLE_ALONE, "rbtrend_instance_destroy");
+			(void)rbtrend_instance_wait_serial(instance, instance->submit_serial.load(), UINT64_MAX);
+		}
 		instance->~rbtrend_instance_t();
 		free(instance);
 	}

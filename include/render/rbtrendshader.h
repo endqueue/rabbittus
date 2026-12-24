@@ -119,6 +119,12 @@ typedef struct RBTREND_SHADER_PACKAGE {
  * (rbtrend_shader_get_reflection()) is the package's, the same on every
  * backend.
  *
+ * Thread: may overlap any call on the same instance, and on any
+ * other instance of its device, but its own instance's destroy (card A88;
+ * rbtrendcontext.h, "Threads", "Making shaders and pipelines"). What it
+ * reads (@p package and what it points to) is the caller's to keep alive
+ * and unchanged until it returns.
+ *
  * @param[in]  instance   Instance whose device the shader is created on.
  * @param[in]  package    The shader's code and reflection. Borrowed for the call.
  * @param[out] out_shader Receives the shader; NULL on failure.

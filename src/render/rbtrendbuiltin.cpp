@@ -34,6 +34,7 @@ extern "C" RBT_RESULT rbtrend_instance_get_fullscreen_vertex_shader(rbtrend_inst
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is NULL");
 	if (RBT_STALE(instance, "rbtrend_instance_get_fullscreen_vertex_shader", "instance"))
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is destroyed");
+	RBTREND_ENTER(instance, "rbtrend_instance_get_fullscreen_vertex_shader");
 	if (!out_shader)
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "out_shader is NULL");
 	rbtrend_builtins &builtins = instance->builtins;

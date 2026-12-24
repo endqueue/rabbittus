@@ -1946,7 +1946,7 @@ RBT_RESULT rbtrend_sampler_create(
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is NULL");
 	if (RBT_STALE(instance, "rbtrend_sampler_create", "instance"))
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is destroyed");
-	RBTREND_ENTER(instance, "rbtrend_sampler_create");
+	RBTREND_ENTER_MAKING(instance, RBT_ROLE_SHARE, "rbtrend_sampler_create");
 	if (!desc)
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc is NULL");
 	if (const RBT_RESULT base = rbtrend_base_check(out_error, "desc", &desc->base, RBT_STRUCT_TYPE_REND_SAMPLER_DESC))

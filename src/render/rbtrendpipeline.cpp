@@ -3,8 +3,11 @@
 #include "rbtrend_internal.hpp"
 #include "rbtrendimages_internal.hpp"
 #include <algorithm>
+#include <cassert>
 #include <cstring>
+#include <mutex>
 #include <utility>
+#include <vector>
 
 // Maps a vertex element type onto the Carrottus GPU format used to describe it in
 // a vertex_attribute_desc. Every type has one: the pipeline refuses any
@@ -57,15 +60,19 @@ rbtrend_compute_pipeline_t::~rbtrend_compute_pipeline_t() {
 void rbtrend_binding_layout_core_release(rbtrend_binding_layout_core *core) {
 	if (!core)
 		return;
-	if (--core->holders > 0)
-		return;
-	// The last holder: no layout or set of these bindings is left, so the
-	// next layout made with them starts a core of its own.
-	std::vector<rbtrend_binding_layout_core *> &cores = core->instance->binding_layout_cores;
-	for (size_t i = 0; i < cores.size(); ++i) {
-		if (cores[i] == core) {
-			cores.erase(cores.begin() + (std::ptrdiff_t)i);
-			break;
+	{
+		std::lock_guard<std::mutex> lock(core->instance->binding_layout_mutex);
+		if (--core->holders > 0)
+			return;
+		// The last holder: no layout or set of these bindings is left, so the
+		// next layout made with them starts a core of its own, and off the
+		// list no other thread reaches this one.
+		rbtrend_instance_t::binding_layout_core_list &cores = core->instance->binding_layout_cores;
+		for (size_t i = 0; i < cores.size(); ++i) {
+			if (cores[i] == core) {
+				cores.erase(cores.begin() + (std::ptrdiff_t)i);
+				break;
+			}
 		}
 	}
 	// Pools, then the layout their sets were allocated against.
@@ -585,10 +592,47 @@ bool rbtrend_binding_set_matches_images(
 	return true;
 }
 
+// The instance's core of the bindings [key], sorted and without names, held
+// once more; NULL if it has none. Under binding_layout_mutex, the caller's.
+static rbtrend_binding_layout_core *rbtrend_binding_layout_core_find(
+    rbtrend_instance instance,
+    const RBTREND_BINDING_DESC *key,
+    uint32_t binding_count) {
+	for (rbtrend_binding_layout_core *core : instance->binding_layout_cores) {
+		if (core->binding_count != binding_count)
+			continue;
+		bool same = true;
+		for (uint32_t i = 0; i < binding_count && same; ++i) {
+			const RBTREND_BINDING_DESC &a = core->bindings[i];
+			const RBTREND_BINDING_DESC &b = key[i];
+			same = a._binding == b._binding && a._type == b._type && a._count == b._count && a._stages == b._stages;
+		}
+		if (same) {
+			++core->holders;
+			return core;
+		}
+	}
+	return nullptr;
+}
+
+// Frees a core no layout was given and the instance never listed, on the
+// thread of the create that made it: it has no pool, whose destroy that
+// thread could not make.
+static void rbtrend_binding_layout_core_discard(rbtrend_binding_layout_core *core) {
+	assert(core->pool_count == 0);
+	crgpu_descriptor_set_layout_destroy(core->layout);
+	free(core);
+}
+
+// Room for cores the instance's list starts with; it doubles from there.
+static const size_t RBTREND_FIRST_CORE_CAPACITY = 8;
+
 // The core of [binding_count] [bindings], checked by the caller: the
 // instance's core of the same bindings if it has one, else a new one with a
 // Carrottus GPU layout of them. Held once more for the caller either way, through
-// [out_core]. Fails, [error] saying why, if a new one can't be made.
+// [out_core]. Fails, [error] saying why, if a new one can't be made. Called on
+// any thread: the lock is let go for the Carrottus GPU call and for every
+// allocation, and the list looked through again after.
 static RBT_RESULT rbtrend_binding_layout_core_acquire(
     rbtrend_instance instance,
     const RBTREND_BINDING_DESC *bindings,
@@ -604,18 +648,10 @@ static RBT_RESULT rbtrend_binding_layout_core_acquire(
 	}
 	std::sort(key, key + binding_count, [](const RBTREND_BINDING_DESC &a, const RBTREND_BINDING_DESC &b) { return a._binding < b._binding; });
 
-	for (rbtrend_binding_layout_core *core : instance->binding_layout_cores) {
-		if (core->binding_count != binding_count)
-			continue;
-		bool same = true;
-		for (uint32_t i = 0; i < binding_count && same; ++i) {
-			const RBTREND_BINDING_DESC &a = core->bindings[i];
-			const RBTREND_BINDING_DESC &b = key[i];
-			same = a._binding == b._binding && a._type == b._type && a._count == b._count && a._stages == b._stages;
-		}
-		if (same) {
-			++core->holders;
-			*out_core = core;
+	{
+		std::lock_guard<std::mutex> lock(instance->binding_layout_mutex);
+		if (rbtrend_binding_layout_core *found = rbtrend_binding_layout_core_find(instance, key, binding_count)) {
+			*out_core = found;
 			return RBT_RESULT_OK;
 		}
 	}
@@ -641,21 +677,49 @@ static RBT_RESULT rbtrend_binding_layout_core_acquire(
 		free(core);
 		return rbtrend_fail_cr(error, sr, "creating the descriptor set layout failed");
 	}
-	try {
-		instance->binding_layout_cores.push_back(core);
-	} catch (const std::bad_alloc &) {
-		crgpu_descriptor_set_layout_destroy(core->layout);
-		free(core);
-		return rbtrend_fail(error, RBT_RESULT_OUT_OF_MEMORY, "no memory for the layout");
+	// Listed, unless another thread listed one of the same bindings while
+	// this one was made: then that is the core, and this one goes. The list
+	// grows as the release queue does (rbtrend_instance_reserve_release).
+	rbtrend_instance_t::binding_layout_core_list grown;
+	for (;;) {
+		rbtrend_binding_layout_core *found = nullptr;
+		size_t wanted                      = 0;
+		{
+			std::lock_guard<std::mutex> lock(instance->binding_layout_mutex);
+			rbtrend_instance_t::binding_layout_core_list &cores = instance->binding_layout_cores;
+			found = rbtrend_binding_layout_core_find(instance, key, binding_count);
+			if (!found) {
+				if (cores.size() == cores.capacity() && grown.capacity() > cores.size()) {
+					// Has the room already: allocates nothing.
+					grown.assign(cores.begin(), cores.end());
+					cores.swap(grown);
+				}
+				if (cores.size() < cores.capacity()) {
+					cores.push_back(core);
+					*out_core = core;
+					return RBT_RESULT_OK;
+				}
+				wanted = cores.capacity() ? cores.capacity() * 2 : RBTREND_FIRST_CORE_CAPACITY;
+			}
+		}
+		if (found) {
+			rbtrend_binding_layout_core_discard(core);
+			*out_core = found;
+			return RBT_RESULT_OK;
+		}
+		try {
+			grown.reserve(wanted);
+		} catch (const std::bad_alloc &) {
+			rbtrend_binding_layout_core_discard(core);
+			return rbtrend_fail(error, RBT_RESULT_OUT_OF_MEMORY, "no memory for the layout");
+		}
 	}
-	*out_core = core;
-	return RBT_RESULT_OK;
 }
 
-// Creates a layout of [binding_count] [bindings], checked by the caller,
-// with a copy of each binding's name, its destroy's retire promised. Fails,
-// [error] saying why, if it can't be created.
-static RBT_RESULT rbtrend_binding_layout_build(
+// Starts a layout of [binding_count] [bindings], checked by the caller, with
+// a copy of each binding's name and no core yet. Fails, [error] saying why,
+// if there is no memory for it.
+static RBT_RESULT rbtrend_binding_layout_start(
     rbtrend_instance instance,
     const RBTREND_BINDING_DESC *bindings,
     uint32_t binding_count,
@@ -688,16 +752,28 @@ static RBT_RESULT rbtrend_binding_layout_build(
 		return rbtrend_fail(error, RBT_RESULT_OUT_OF_MEMORY, "no memory for the layout's names");
 	}
 
-	if (const RBT_RESULT acquired = rbtrend_binding_layout_core_acquire(instance, bindings, binding_count, &result->core, error)) {
-		RBTREND_DESTRUCT__T(result, rbtrend_binding_layout_t);
-		return acquired;
-	}
+	*out_layout = result;
+	return RBT_RESULT_OK;
+}
+
+// Ends a layout's create: its destroy's retire promised, then its core taken,
+// last of all, so nothing can fail once it holds one and a create never lets
+// go of a core. Fails, [error] saying why, with [layout] destroyed.
+static RBT_RESULT rbtrend_binding_layout_finish(
+    rbtrend_binding_layout_t *layout,
+    const RBTREND_BINDING_DESC *bindings,
+    RBTREND_ERROR *error) {
+	rbtrend_instance instance = layout->instance;
 	// Its destroy's retire, promised now so the destroy can't fail.
 	if (rbtrend_instance_reserve_release(instance, 1) != RBT_RESULT_OK) {
-		RBTREND_DESTRUCT__T(result, rbtrend_binding_layout_t);
+		RBTREND_DESTRUCT__T(layout, rbtrend_binding_layout_t);
 		return rbtrend_fail(error, RBT_RESULT_OUT_OF_MEMORY, "no memory to release the layout later");
 	}
-	*out_layout = result;
+	if (const RBT_RESULT acquired = rbtrend_binding_layout_core_acquire(instance, bindings, layout->binding_count, &layout->core, error)) {
+		rbtrend_instance_unreserve_release(instance, 1);
+		RBTREND_DESTRUCT__T(layout, rbtrend_binding_layout_t);
+		return acquired;
+	}
 	return RBT_RESULT_OK;
 }
 
@@ -803,7 +879,7 @@ static RBT_RESULT rbtrend_shader_create_from(
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is NULL");
 	if (RBT_STALE(instance, "rbtrend_shader_create", "instance"))
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is destroyed");
-	RBTREND_ENTER(instance, "rbtrend_shader_create");
+	RBTREND_ENTER_MAKING(instance, RBT_ROLE_SHARE, "rbtrend_shader_create");
 	if (!package)
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "package is NULL");
 	if (const RBT_RESULT base = rbtrend_base_check(out_error, "package", &package->base, RBT_STRUCT_TYPE_REND_SHADER_PACKAGE))
@@ -960,7 +1036,7 @@ RBT_RESULT rbtrend_graphics_pipeline_create(
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is NULL");
 	if (RBT_STALE(instance, "rbtrend_graphics_pipeline_create", "instance"))
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is destroyed");
-	RBTREND_ENTER(instance, "rbtrend_graphics_pipeline_create");
+	RBTREND_ENTER_MAKING(instance, RBT_ROLE_SHARE, "rbtrend_graphics_pipeline_create");
 	if (!desc_in)
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc is NULL");
 	if (const RBT_RESULT base = rbtrend_base_check(out_error, "desc", &desc_in->base, RBT_STRUCT_TYPE_REND_GRAPHICS_PIPELINE_DESC))
@@ -1333,7 +1409,7 @@ RBT_RESULT rbtrend_compute_pipeline_create(
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is NULL");
 	if (RBT_STALE(instance, "rbtrend_compute_pipeline_create", "instance"))
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is destroyed");
-	RBTREND_ENTER(instance, "rbtrend_compute_pipeline_create");
+	RBTREND_ENTER_MAKING(instance, RBT_ROLE_SHARE, "rbtrend_compute_pipeline_create");
 	if (!desc_in)
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "desc is NULL");
 	if (const RBT_RESULT base = rbtrend_base_check(out_error, "desc", &desc_in->base, RBT_STRUCT_TYPE_REND_COMPUTE_PIPELINE_DESC))
@@ -1475,7 +1551,7 @@ RBT_RESULT rbtrend_binding_layout_create(
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is NULL");
 	if (RBT_STALE(instance, "rbtrend_binding_layout_create", "instance"))
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is destroyed");
-	RBTREND_ENTER(instance, "rbtrend_binding_layout_create");
+	RBTREND_ENTER_MAKING(instance, RBT_ROLE_SHARE, "rbtrend_binding_layout_create");
 	if (!bindings)
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "bindings is NULL");
 	if (binding_count == 0)
@@ -1502,7 +1578,13 @@ RBT_RESULT rbtrend_binding_layout_create(
 	if (!out_layout)
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "out_layout is NULL");
 
-	return rbtrend_binding_layout_build(instance, bindings, binding_count, out_layout, out_error);
+	rbtrend_binding_layout_t *result = nullptr;
+	if (const RBT_RESULT started = rbtrend_binding_layout_start(instance, bindings, binding_count, &result, out_error))
+		return started;
+	if (const RBT_RESULT finished = rbtrend_binding_layout_finish(result, bindings, out_error))
+		return finished;
+	*out_layout = result;
+	return RBT_RESULT_OK;
 }
 
 // Whether two declarations of one block, [a_count] members from [a] and
@@ -1545,7 +1627,7 @@ RBT_RESULT rbtrend_binding_layout_create_from_shaders(
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is NULL");
 	if (RBT_STALE(instance, "rbtrend_binding_layout_create_from_shaders", "instance"))
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "instance is destroyed");
-	RBTREND_ENTER(instance, "rbtrend_binding_layout_create_from_shaders");
+	RBTREND_ENTER_MAKING(instance, RBT_ROLE_SHARE, "rbtrend_binding_layout_create_from_shaders");
 	if (!shaders)
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "shaders is NULL");
 	if (shader_count == 0)
@@ -1610,8 +1692,8 @@ RBT_RESULT rbtrend_binding_layout_create_from_shaders(
 		return rbtrend_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "no shader uses a binding of set %u", set);
 
 	rbtrend_binding_layout_t *result = nullptr;
-	if (const RBT_RESULT built = rbtrend_binding_layout_build(instance, bindings, binding_count, &result, out_error))
-		return built;
+	if (const RBT_RESULT started = rbtrend_binding_layout_start(instance, bindings, binding_count, &result, out_error))
+		return started;
 	try {
 		for (uint32_t i = 0; i < binding_count; ++i) {
 			const RBTREND_SHADER_RESOURCE &resource = *sources[i];
@@ -1644,11 +1726,11 @@ RBT_RESULT rbtrend_binding_layout_create_from_shaders(
 			block.uniform_count = (uint32_t)result->uniforms.size() - block.first_uniform;
 		}
 	} catch (const std::bad_alloc &) {
-		// Made, its retire promised: given back the way a destroy would.
-		rbtrend_instance_unreserve_release(instance, 1);
 		RBTREND_DESTRUCT__T(result, rbtrend_binding_layout_t);
 		return rbtrend_fail(out_error, RBT_RESULT_OUT_OF_MEMORY, "no memory for the layout's blocks");
 	}
+	if (const RBT_RESULT finished = rbtrend_binding_layout_finish(result, bindings, out_error))
+		return finished;
 	*out_layout = result;
 	return RBT_RESULT_OK;
 }
@@ -1917,7 +1999,10 @@ static RBT_RESULT rbtrend_binding_set_build(
 	result->layout   = layout;
 	// Held from here on: the destructor lets go of it on every path below.
 	result->core = layout->core;
-	++result->core->holders;
+	{
+		std::lock_guard<std::mutex> lock(layout->instance->binding_layout_mutex);
+		++result->core->holders;
+	}
 	result->instance = layout->instance;
 
 	// What the set was built from, for rbtrend_binding_set_update to change

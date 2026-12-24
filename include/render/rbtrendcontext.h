@@ -23,8 +23,9 @@
  * two calls are inside Rend for the same instance at once.
  *
  * That is every call that takes the instance or a handle created from it,
- * the create calls included and the destroy calls mostly excepted (below),
- * because they meet in state the instance holds:
+ * the create calls included but the six making ones and the destroy
+ * calls mostly excepted (below), because they meet in state the instance
+ * holds:
  *
  * - the count of submissions and the release of what was destroyed: every
  *   call that submits, rbtrend_instance_next_frame() and
@@ -75,6 +76,54 @@
  *   recording of a command that names it - and that the order the destroy
  *   calls ask for (a view before its texture, a set before its layout) is
  *   kept by whoever makes them.
+ * - Making shaders and pipelines (card A88; the name covers the
+ *   layouts and samplers they need):
+ *   rbtrend_shader_create(), rbtrend_binding_layout_create(),
+ *   rbtrend_binding_layout_create_from_shaders(), rbtrend_sampler_create(),
+ *   rbtrend_graphics_pipeline_create() and
+ *   rbtrend_compute_pipeline_create(). Each may overlap any call on the
+ *   same instance but the instance's own destroy: the others of these on
+ *   any number of threads, a compile, a submission,
+ *   rbtrend_instance_next_frame(), rbtrend_instance_wait_idle(), a
+ *   readback, a resize, a trim of the render targets, a binding set's
+ *   create, update and destroy, every destroy. So a driver's compile may
+ *   run on a thread of the caller's while another draws. With it:
+ *   - What a create reads is the caller's to keep alive and unchanged
+ *     until it returns: its desc or arguments and what they point to, and
+ *     the shaders and binding layouts they name. Any number of creates may
+ *     read one shader or layout at once, and a set of a layout may be
+ *     created, updated and bound while a pipeline naming the layout is
+ *     made. A destroy of a handle a running create reads is a use of it
+ *     meanwhile, outside the rule above and not checked: a destroyed
+ *     handle is refused only when the destroy came before the call.
+ *   - The handle a create returns is used by one caller at a time, as
+ *     every handle is. Handing a handle across threads is the caller's to
+ *     order, both ways: whatever passes it (a lock, a queue, an atomic
+ *     store with release and a load with acquire, a join) orders a
+ *     create's writes before the other thread's first use of what it
+ *     returns, and a shader's or layout's create (and any destroy of it)
+ *     before a create on another thread that names it. A handle read
+ *     across threads with nothing between is a data race.
+ *   - What the creates share behind the handles (the binding layouts of
+ *     the same bindings, the queue of what was destroyed, the serials
+ *     telling handles apart) the instance guards itself, with locks never
+ *     held across a call into Carrottus GPU, where the driver compiles,
+ *     nor across an allocation: a create holds one for a search, a count
+ *     or a copy of a list's live entries. The call drawing may wait, at
+ *     each place it takes one, for the holds of the creates queued there,
+ *     never for a compile in Rend or Carrottus GPU. Whether the driver's
+ *     compile delays a submission is the driver's (measured:
+ *     RBTREND_TODO.md, item 74).
+ *   - The device's CR_ALLOCATOR is then called from several threads at
+ *     once (crcore.h, the allocator's rules): one that locks makes its
+ *     lock a wait the drawing thread may meet.
+ *   - Each still returns what it returns today, and a failed one changes
+ *     nothing another thread sees: no handle, nothing held (a serial a
+ *     failed sampler took is a gap no call shows).
+ *   Two instances on one device: a create on either may overlap any call
+ *   on both, the other's destroy included (the creates call only what
+ *   Carrottus GPU lets overlap anything on the device); everything else
+ *   still treats them as one instance (below).
  * - Recording into different command lists, one caller to a list, with
  *   rbtrend_command_list_send() and rbtrend_command_list_reset(), and filling
  *   different draw lists with rbtrend_draw_list_add() and
@@ -84,15 +133,20 @@
  *   command memory for the frame.
  *
  * Two instances share nothing of Rend's, which keeps no state outside an
- * instance. Whether two callers may then use them at once is Carrottus GPU's to
- * say, since two instances created on one device call into the same
- * device, and crgpu.h promises nothing about that. Until it does, treat
- * every instance on one device as one instance for this rule.
+ * instance. Whether two callers may then use them at once is Carrottus
+ * GPU's to say, since two instances created on one device call into the
+ * same device. It lets the calls that make shader modules, descriptor set
+ * layouts, samplers and pipelines overlap any other call on the device,
+ * and nothing else, so the creates above may overlap anything
+ * on any instance of the device; for every other call, treat every
+ * instance on one device as one instance for this rule.
  *
  * A call that blocks, blocks its caller and holds the instance for as long:
  * rbtrend_instance_next_frame(), rbtrend_instance_wait_idle(),
  * rbtrend_instance_destroy(), a texture readback, and a swap chain's resize
- * and destroy.
+ * and destroy. None of them blocks a create on another thread, and no
+ * create blocks one of them but for the holds of the instance's locks
+ * ("Making shaders and pipelines", above).
  *
  * Rend never calls back. No code of the caller's runs inside it, and what
  * a destroy call leaves to be released later is released inside a later
@@ -105,8 +159,12 @@
  * prints both calls' names on stderr, and goes on. The recordings, which
  * are one caller to a list, are checked on their list, and so are a list's
  * compile and submit, which check the instance as well. The get_ and find
- * calls and the destroys are not checked, being the exceptions. It checks
- * overlap, not which thread calls. A Release build checks nothing.
+ * calls and the destroys are not checked, being the exceptions. Nor are
+ * the creates of shaders and pipelines against the rest, being exceptions
+ * too; but a create inside the instance while
+ * rbtrend_instance_destroy() waits for the GPU is reported, both names
+ * printed, either way round. It checks overlap, not which thread calls. A
+ * Release build checks nothing.
  *
  * @par Destroying
  * A destroy call of anything the GPU uses - a buffer, a texture or a view of
