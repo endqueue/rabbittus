@@ -43,6 +43,9 @@ generation (see `CLAUDE.md`, "Writing a new module"): `RBT_RESULT` returns,
 
 - [x] **HarfBuzz** (MIT): shaping, and glyph outlines through
       `hb_font_draw_glyph`, so FreeType isn't needed at all.
+      Built with `HB_NO_GETENV` since 2026-12-24 (the user's yes): `HB_SHAPER_LIST`
+      in a machine's environment changed layouts (`rbttext_bits_environment`,
+      seen failing first).
 - [x] **msdfgen** core (MIT): MTSDF generation from an outline built from
       HarfBuzz's draw callbacks. Not msdfgen's `ext` (that is FreeType and
       file loading) and not msdf-atlas-gen (its packer assumes a fixed

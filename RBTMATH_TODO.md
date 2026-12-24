@@ -671,8 +671,10 @@ the median 0.0023. Record: `../prompts/owed_builds_25_a89_record.md`.
   refraction), `rbtmathsolar_bits_tests` (the bits, against
   `tests/rbtmathsolar_reference.c`'s; label `threads`), and a scenario in
   `rbtnoalloc_tests`. Their data and its tools: `tests/data/rbtmathsolar/README.md`.
-- [ ] Bench: `rbtmathsolar_bench`, by hand, Release: not run yet (no gap on
-  the machine in an hour, 2026-12-23).
+- [x] Bench: `rbtmathsolar_bench`, Release, the Fedora desktop, 2026-12-24
+      (quiet; ns a position, median of 21, three runs within 1%): one instant
+      a call 450, 494 with refraction; 1,440 a call 393 and 433; 8,760 a call
+      409 and 453.
 - [ ] **Not verified yet:** arm64, where contraction is always at hand, so the
   real check that none is made; FPCR.FZ; Apple's `fmod` (the Mac's pass);
   MSVC's build and its `fmod` (Windows, at your call); bionic's `fmod`

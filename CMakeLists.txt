@@ -532,6 +532,10 @@ add_library(rbttext_harfbuzz STATIC ${RBTTEXT_HARFBUZZ_COPY}/harfbuzz-subset.cc)
 target_include_directories(rbttext_harfbuzz PUBLIC ${RBTTEXT_HARFBUZZ_COPY})
 set_target_properties(rbttext_harfbuzz PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17)
 target_link_libraries(rabbittus PRIVATE rbttext_harfbuzz)
+# HarfBuzz picks its shapers, font functions and face loader by environment
+# variables (HB_SHAPER_LIST, HB_FONT_FUNCS, HB_FACE_LOADER) unless told not to:
+# a machine's environment must not change a layout.
+target_compile_definitions(rbttext_harfbuzz PRIVATE HB_NO_GETENV)
 # HarfBuzz's work budget for one glyph's drawing (hb-limits.hh's
 # HB_BUDGET_GLYPH), set explicitly from this one value and given to
 # src/text/rbttext_atlas.cpp, whose draw callbacks hand HarfBuzz a live
@@ -971,6 +975,11 @@ if (RABBITTUS_BUILD_TESTS)
     add_executable(rbttext_bits_tests tests/rbttext_bits_tests.c)
     target_link_libraries(rbttext_bits_tests PRIVATE rabbittus)
     add_test(NAME rbttext_bits_tests COMMAND rbttext_bits_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/rbttext)
+    # The same with the environment variables HarfBuzz reads by default set:
+    # a machine's environment changes no layout (HB_NO_GETENV, above).
+    add_test(NAME rbttext_bits_environment COMMAND rbttext_bits_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/rbttext)
+    set_tests_properties(rbttext_bits_environment PROPERTIES
+            ENVIRONMENT "HB_SHAPER_LIST=fallback;HB_FONT_FUNCS=none;HB_FACE_LOADER=none")
     # Outlines taken beside glyphs generated from one face (card A111): it
     # starts threads, so it carries the label -tsan runs by.
     add_executable(rbttext_threads_tests tests/rbttext_threads_tests.cpp)
