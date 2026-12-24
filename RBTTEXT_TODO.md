@@ -644,3 +644,13 @@ repo's `DECISIONS.md` sets it.
   carriage returns removed (card X23)
   `5d65878a35f8c89be3267c7451890c7e153388a6379b39e50e9bc9a508080b8b`
   (card A117; the workspace's `prompts/owed_drafts_16_a112_record.md`).
+- **A cap on what shaping one layout may cost** (A128, a, decided 2026-12-24
+  with the user): a required `max_operations` in the layout desc, one budget
+  over the whole build, past it `RBT_RESULT_LIMIT`, a real failure for memory
+  staying `RBT_RESULT_OUT_OF_MEMORY`. Not built.
+  Draft: `rbttext_shaping_cap_draft.h`, version 5, approved 2026-12-24 as
+  written, SHA-256 with carriage returns removed
+  `e00c52c14a7b807aeae62bf58ff0880b6b0f4c63d76b0c24d31edc6fe4be3628`
+  (card A135; the workspace's `prompts/owed_drafts_24_a128_record.md`), its
+  questions answered as recommended. Built after Linxer's C4. Cards from it:
+  A136, A137.
