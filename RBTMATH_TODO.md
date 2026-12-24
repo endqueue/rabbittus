@@ -652,11 +652,28 @@ Earth, a date and a time with its UTC offset), pure maths over Rabbittus
 Math's own functions, with a golden file and NOAA's worked examples
 within 0.01 degrees. Approved as a draft before it is built (card X21).
 
-Drafted 2026-12-22, for approval: `rbtmath_solar_draft.h` version 4 (card
+Drafted 2026-12-22: `drafts/built/rbtmath_solar_draft.h` version 4 (card
 A121; record `../prompts/owed_drafts_21_a89_record.md`, "For the user").
 
 **Approved by you 2026-12-23** with its Q1 (b) (the draft's "Q1 (b)" lines built
 in place of those they replace), Q2 to Q4 as recommended. SHA-256 with
 carriage returns removed
 `8c7acf1004bfd0d394db3aab77a9ee9ec9a2d3d213a846f2ee14127fa4c47457`.
-Every session building it checks the SHA-256 first and stops on a mismatch.
+
+**Built on the Fedora desktop 2026-12-23**, on the branch `bot1`:
+`include/math/rbtmathsolar.h` (the Definition in its comment),
+`src/math/rbtmathsolar.cpp` and `rbtmathsolar_internal.hpp`, struct type 4009.
+Additions only. Against JPL Horizons, 1800 to 2100: 0.0102 degrees at worst,
+the median 0.0023. Record: `../prompts/owed_builds_25_a89_record.md`.
+
+- Tests: `rbtmathsolar_tests` (Horizons, the edges, every refusal),
+  `rbtmathsolar_internal_tests` (NOAA's spreadsheet: the declination and the
+  refraction), `rbtmathsolar_bits_tests` (the bits, against
+  `tests/rbtmathsolar_reference.c`'s; label `threads`), and a scenario in
+  `rbtnoalloc_tests`. Their data and its tools: `tests/data/rbtmathsolar/README.md`.
+- [ ] Bench: `rbtmathsolar_bench`, by hand, Release: not run yet (no gap on
+  the machine in an hour, 2026-12-23).
+- [ ] **Not verified yet:** arm64, where contraction is always at hand, so the
+  real check that none is made; FPCR.FZ; Apple's `fmod` (the Mac's pass);
+  MSVC's build and its `fmod` (Windows, at your call); bionic's `fmod`
+  (Android).

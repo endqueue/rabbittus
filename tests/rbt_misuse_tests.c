@@ -20,6 +20,7 @@
 #include "math/rbtmathfunctions.h"
 #include "math/rbtmathmedium.h"
 #include "math/rbtmathnoise.h"
+#include "math/rbtmathsolar.h"
 #include "math/rbtmathpoly.h"
 #include "sync/rbtsyncnet.h"
 #include "text/rbttext.h"
@@ -1707,6 +1708,8 @@ int main(void)
     expect_error("rbtmath_shell_medium_compute_phase", rbtmath_shell_medium_compute_phase((const RBTMATH_SHELL_MEDIUM *){0}, (const float *){0}, (uint32_t){0}, (float *){0}, (RBTMATH_ERROR *){0}));
     calls++;
     expect_error("rbtmath_shell_medium_compute_transmittance", rbtmath_shell_medium_compute_transmittance((const RBTMATH_SHELL_MEDIUM *){0}, (const float *){0}, (const float *){0}, (uint32_t){0}, (uint32_t){0}, (float *){0}, (RBTMATH_ERROR *){0}));
+    calls++;
+    expect_error("rbtmath_solar_compute_positions", rbtmath_solar_compute_positions((const RBTMATH_SOLAR_POSITION_DESC *){0}, (const RBTMATH_SOLAR_INSTANT *){0}, (uint32_t){0}, (RBTMATH_SOLAR_POSITION *){0}, (RBTMATH_ERROR *){0}));
     calls++;
     expect_error("rbtrend_atmosphere_create", rbtrend_atmosphere_create((rbtrend_instance){0}, (const RBTREND_ATMOSPHERE_DESC *){0}, (rbtrend_atmosphere *){0}, (RBTREND_ERROR *){0}));
     calls++;

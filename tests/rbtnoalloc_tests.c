@@ -26,6 +26,7 @@
 #include "math/rbtmathfog.h"
 #include "math/rbtmathfunctions.h"
 #include "math/rbtmathnoise.h"
+#include "math/rbtmathsolar.h"
 #include "text/rbttext.h"
 #include <math.h>
 #include <stdbool.h>
@@ -919,6 +920,40 @@ static void test_functions(void)
     }
 }
 
+// ---- Rabbittus Math's position of the sun -----------------------------------------------
+//
+// 1,000 instants from one place a frame, each refraction: nothing allocates
+// (rbtmathsolar.h, "Allocation").
+
+enum { SOLAR_INSTANTS = 1000 };
+static RBTMATH_SOLAR_INSTANT solar_instants[SOLAR_INSTANTS];
+static RBTMATH_SOLAR_POSITION solar_positions[SOLAR_INSTANTS];
+
+static void test_solar(void)
+{
+    for (int i = 0; i < SOLAR_INSTANTS; i++)
+    {
+        solar_instants[i].year        = 2024;
+        solar_instants[i].month       = (uint16_t)(1 + i % 12);
+        solar_instants[i].day         = (uint16_t)(1 + i % 28);
+        solar_instants[i].utc_seconds = (double)((i * 7919) % 86400);
+    }
+    RBTMATH_SOLAR_POSITION_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.base.type         = RBT_STRUCT_TYPE_MATH_SOLAR_POSITION_DESC;
+    desc.latitude_degrees  = 51.5;
+    desc.longitude_degrees = -0.1;
+    desc.delta_t_seconds   = 69.0;
+    start_counting();
+    for (int f = 0; f < FRAMES; f++)
+    {
+        desc.refraction = f % 2 ? RBTMATH_SOLAR_REFRACTION_STANDARD : RBTMATH_SOLAR_REFRACTION_NONE;
+        CHECK(rbtmath_solar_compute_positions(&desc, solar_instants, SOLAR_INSTANTS, solar_positions, NULL) == RBT_RESULT_OK);
+    }
+    stop_counting();
+    report("Rabbittus Math's position of the sun at 1,000 instants");
+}
+
 // ---- Rabbittus Math's fog and baked noise volumes ---------------------------------------
 //
 // Each fog call over 4,096 points a frame, a WORLEY volume's slice baked and
@@ -1259,6 +1294,7 @@ int main(int argc, char **argv)
     test_bvh();
     test_noise();
     test_functions();
+    test_solar();
     test_fog();
     test_clouds();
     test_jobs();

@@ -32,7 +32,7 @@ so in its opening comment, along with what the module deliberately does *not* do
 |---|---|---|---|
 | Core | `rbtcore.h` | `RBT_RESULT`, `RBT_`, `rbt_`, `RABBITTUS_VERSION` | The version, the shared result enum, struct bases and debug names |
 | Rend | `render/rbtrend*.h` | `rbtrend_` / `RBTREND_` | Renderer over Carrottus GPU; older code, mid-overhaul. Beside the core (buffers, images, pipelines, command lists, the lit draw list, post-processing): atmospheres round a sphere (`rbtrendatmosphere.h`), height fog and a froxel grid (`rbtrendlit.h`, `rbtrendfog.h`), a scene's cover of snow and wetness, layered lit surfaces and alpha modes (`rbtrendlit.h`), volumetric clouds (`rbtrendclouds.h`), GPU particles (`rbtrendparticles.h`), read-back by request (`rbtrendimages.h`), ray tracing (`rbtrendraytracing.h`) |
-| Rabbittus Math | `rbtmath.h`, `math/rbtmath*.h` | `Rbt*` types, `rbtmath_` / `RBTMATH_` | Double-precision CPU ray casting, convex-volume tests and shapes overlapped and swept (one GJK) against meshes and instance BVHs (`rbtmathbvh.h`); exact plane polygons on an integer grid (`rbtmathpoly.h`); layered media in a spherical shell (`rbtmathmedium.h`), coherent noise (`rbtmathnoise.h`), fog (`rbtmathfog.h`) and cloud layers (`rbtmathclouds.h`); elementary functions with the same bits everywhere (`rbtmathfunctions.h`). The bit-exact sources build with contraction off (`cmake/rabbittus_no_contract.cmake`, card A63). Unrelated to Rend's drawing |
+| Rabbittus Math | `rbtmath.h`, `math/rbtmath*.h` | `Rbt*` types, `rbtmath_` / `RBTMATH_` | Double-precision CPU ray casting, convex-volume tests and shapes overlapped and swept (one GJK) against meshes and instance BVHs (`rbtmathbvh.h`); exact plane polygons on an integer grid (`rbtmathpoly.h`); layered media in a spherical shell (`rbtmathmedium.h`), coherent noise (`rbtmathnoise.h`), fog (`rbtmathfog.h`) and cloud layers (`rbtmathclouds.h`); elementary functions with the same bits everywhere (`rbtmathfunctions.h`); the sun's position from a place at an instant (`rbtmathsolar.h`). The bit-exact sources build with contraction off (`cmake/rabbittus_no_contract.cmake`, card A63). Unrelated to Rend's drawing |
 | Rabbittus Archive | `archive/rbtarchive.h` | `rbtarchive_` / `RBTARCHIVE_` | ZIP through caller callbacks; no I/O of its own. Entries whole or streamed, raw entries, updating, strict reading |
 | Rabbittus Audio | `audio/rbtaudio.h`, `audio/rbtaudiocues.h` | `rbtaudio_` / `RBTAUDIO_` | Mixer (lookahead limiter, dithered 16-bit output), cues and sound banks; WAV, FLAC, Ogg Vorbis and Opus decoding; offline resampling and Opus encoding; streamed sounds through a caller's source on the caller's scheduler; spatial audio over the caller's listeners |
 | Rabbittus Sync | `sync/rbtsyncnet.h` | `rbtsync_` / `RBTSYNC_` | Sessions, channels, snapshots over Carrottus Net |
@@ -348,7 +348,8 @@ CONVENTIONS.md's ("Code layout and structure", Tests).
     beside it (`rbtarchive_allocfail_tests.c`, `rbtjobs_tests.c`), and
     `rbt_misuse_tests.c` includes every public header as C.
   - **It tests an internal C++ header** in `src/`, which it includes on
-    purpose: `rbthashindex_tests.cpp`, `rbtoverlap_tests.cpp` (with threads),
+    purpose: `rbthashindex_tests.cpp`, `rbtmathsolar_internal_tests.cpp`,
+    `rbtoverlap_tests.cpp` (with threads),
     `rbtrendcopies_tests.cpp`, `rbtrendhistory_tests.cpp`,
     `rbtrendranges_tests.cpp`, `rbtrendreflect_tests.cpp` (the reflection
     tool's `rbtrend_reflect_tool.hpp`), `rbtrendviewsets_tests.cpp`.
