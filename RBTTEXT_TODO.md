@@ -652,5 +652,5 @@ repo's `DECISIONS.md` sets it.
   written, SHA-256 with carriage returns removed
   `e00c52c14a7b807aeae62bf58ff0880b6b0f4c63d76b0c24d31edc6fe4be3628`
   (card A135; the workspace's `prompts/owed_drafts_24_a128_record.md`), its
-  questions answered as recommended. Built after Linxer's C4. Cards from it:
+  questions answered as recommended. When it is built: the card. Cards from it:
   A136, A137.
