@@ -11,6 +11,7 @@
 // Written in C, like rbttext_tests.c. Takes the data folder as its argument.
 
 #include "text/rbttext.h"
+#include "rbttext_sfnt_read.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -44,6 +45,35 @@ static int failures = 0;
 // 'a''s as a number.
 #define EXPECTED_LEAST_EDGES_CRC 0x3BD4512Du // 4 a rectangle, 1 a space or the empty .notdef
 #define EXPECTED_VARIABLE_LEAST_EDGES 47u
+// Added 2026-12-23 (card A111), recorded on the Fedora desktop (GCC 15,
+// x86-64), Debug and Release: the outlines of the layout's glyphs in its
+// order, then the CFF 'o', then the variable 'a' at weight 637, each segment
+// as seven little-endian uint32s (the kind, then the floats' bits), by
+// CRC-32. No VARC glyph: HarfBuzz turns one by libm (card A110, open).
+#define EXPECTED_OUTLINE_CRC 0x5F388632u
+// Added 2026-12-23 (card A112), recorded on the Fedora desktop (GCC 15 and
+// Clang 21 agreeing, x86-64), Debug and Release: each subset's bytes
+// (rbttext_face_write_subset()) by CRC-32, and its size. Re-recorded only in
+// a commit changing HarfBuzz's pin, the changed copy or a test font, and
+// named there.
+typedef struct SubsetCase
+{
+    const char *font;
+    uint32_t index;
+    float weight; // 0: the face's default
+    uint32_t codepoints[9]; // the glyphs by character, or (where codepoints[0] is 0) by id below
+    uint32_t ids[9];
+    uint32_t count;
+    uint32_t crc, size;
+} SubsetCase;
+static const SubsetCase subset_cases[6] = {
+    {"rbttext_test_a.ttf", 0, 0.0f, {0x61, 0x41}, {0}, 2, 0x790A94BBu, 512u}, // static TrueType
+    {"rbttext_subset_cff.otf", 0, 0.0f, {0}, {1, 2, 3, 4, 5, 6, 7, 8, 9}, 9, 0x6E9584A1u, 788u}, // name-keyed CFF
+    {"rbttext_subset_cid.otf", 0, 0.0f, {0}, {1, 3, 4, 5, 7, 9}, 6, 0x07CADDF1u, 732u}, // CID-keyed CFF
+    {"rbttext_variable_abc.ttf", 0, 637.0f, {0x61, 0x62, 0x63}, {0}, 3, 0x33056633u, 848u}, // a glyf instance
+    {"rbttext_test_ab.ttc", 1, 0.0f, {0x61, 0x4E00}, {0}, 2, 0x0A70522Cu, 488u}, // a TTC's second face
+    {"rbttext_subset_cff_ops.otf", 0, 0.0f, {0}, {1}, 1, 0x26D6C7FAu, 480u}, // 12 21, reserved ops
+};
 
 static uint32_t crc32_of(uint32_t crc, const void *data, size_t size)
 {
@@ -119,6 +149,40 @@ static uint32_t least_edges(rbttext_face face, uint32_t glyph, float pixels_per_
     return lo;
 }
 
+// [crc] over [glyph]'s outline, each segment as seven little-endian uint32s.
+static uint32_t outline_crc(rbttext_face face, uint32_t glyph, uint32_t crc)
+{
+    uint32_t count = 0;
+    CHECK(rbttext_face_get_glyph_outline(face, glyph, UINT32_MAX, NULL, 0, &count, NULL) == RBT_RESULT_OK);
+    if (!count)
+        return crc;
+    RBTTEXT_OUTLINE_SEGMENT *segments = (RBTTEXT_OUTLINE_SEGMENT *)malloc(count * sizeof(*segments));
+    CHECK(segments != NULL);
+    if (!segments)
+        return crc;
+    if (rbttext_face_get_glyph_outline(face, glyph, UINT32_MAX, segments, count, &count, NULL) != RBT_RESULT_OK)
+    {
+        CHECK(!"the outline filled");
+        count = 0;
+    }
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const float values[6] = {segments[i].x1, segments[i].y1, segments[i].x2,
+                                 segments[i].y2, segments[i].x,  segments[i].y};
+        uint32_t words[7];
+        words[0] = (uint32_t)segments[i].kind;
+        memcpy(&words[1], values, sizeof(values));
+        for (int k = 0; k < 7; k++)
+        {
+            const uint8_t bytes[4] = {(uint8_t)words[k], (uint8_t)(words[k] >> 8), (uint8_t)(words[k] >> 16),
+                                      (uint8_t)(words[k] >> 24)};
+            crc = crc32_of(crc, bytes, 4);
+        }
+    }
+    free(segments);
+    return crc;
+}
+
 // Every stroke point of [face]'s glyphs for [codepoints], as bytes.
 static uint32_t strokes_crc(rbttext_face face, const uint32_t *codepoints, int count, uint32_t crc)
 {
@@ -143,6 +207,63 @@ static uint32_t strokes_crc(rbttext_face face, const uint32_t *codepoints, int c
         }
     }
     return crc;
+}
+
+// One subset case's CRC-32 and size; false (with a failure) when it can't be made.
+static bool subset_crc(const char *dir, const SubsetCase *c, uint32_t *out_crc, uint64_t *out_size)
+{
+    *out_crc = 0;
+    *out_size = 0;
+    size_t size = 0;
+    uint8_t *font = read_file(dir, c->font, &size);
+    CHECK(font != NULL);
+    if (!font)
+        return false;
+    RBTTEXT_VARIATION v = {0x77676874u, c->weight};
+    RBTTEXT_FACE_DESC fd;
+    memset(&fd, 0, sizeof(fd));
+    fd.base.type = RBT_STRUCT_TYPE_TEXT_FACE_DESC;
+    fd.data = font;
+    fd.data_size = size;
+    fd.collection_index = c->index;
+    fd.variations = c->weight != 0.0f ? &v : NULL;
+    fd.variation_count = c->weight != 0.0f ? 1 : 0;
+    fd.max_data_size = UINT64_MAX; // no caps: the test's own fonts
+    fd.max_faces = UINT32_MAX;
+    fd.max_tables = UINT32_MAX;
+    fd.max_glyphs = UINT32_MAX;
+    fd.max_axes = UINT32_MAX;
+    rbttext_face face = NULL;
+    CHECK(rbttext_face_create(&fd, &face, NULL) == RBT_RESULT_OK);
+    uint32_t glyphs[9];
+    for (uint32_t i = 0; face && i < c->count; i++)
+    {
+        glyphs[i] = c->ids[i];
+        if (c->codepoints[0] != 0)
+            CHECK(rbttext_face_find_glyph(face, c->codepoints[i], &glyphs[i]) == RBT_RESULT_OK);
+    }
+    bool ok = false;
+    uint64_t subset_size = 0;
+    if (face)
+    {
+        const RBT_RESULT result = rbttext_face_write_subset(face, glyphs, c->count, UINT64_MAX, NULL, 0, &subset_size,
+                                                            NULL);
+        CHECK(result == RBT_RESULT_OK);
+        uint8_t *bytes = result == RBT_RESULT_OK ? (uint8_t *)malloc((size_t)subset_size) : NULL;
+        if (bytes && rbttext_face_write_subset(face, glyphs, c->count, UINT64_MAX, bytes, subset_size, &subset_size,
+                                               NULL) == RBT_RESULT_OK)
+        {
+            const SfntBytes sfnt = {bytes, subset_size};
+            CHECK(sfnt_glyph_count(sfnt) > 0); // an sfnt the reader reads
+            *out_crc = crc32_of(0, bytes, (size_t)subset_size);
+            *out_size = subset_size;
+            ok = true;
+        }
+        free(bytes);
+    }
+    rbttext_face_destroy(face);
+    free(font);
+    return ok;
 }
 
 int main(int argc, char **argv)
@@ -259,6 +380,27 @@ int main(int argc, char **argv)
     printf("rbttext_bits_tests: least max_edges: CRC-32 %08X (expected %08X)\n", least_crc, EXPECTED_LEAST_EDGES_CRC);
     CHECK(least_crc == EXPECTED_LEAST_EDGES_CRC);
 
+    // The outlines: the layout's glyphs, then the CFF 'o' (the variable 'a'
+    // below).
+    uint32_t outlines = 0;
+    for (uint32_t i = 0; i < glyph_count; i++)
+        outlines = outline_crc(faces[glyphs[i].face_index], glyphs[i].glyph, outlines);
+    {
+        size_t size_c = 0;
+        uint8_t *font_c = read_file(argv[1], "rbttext_test_cff.otf", &size_c);
+        CHECK(font_c != NULL);
+        face_desc.data = font_c;
+        face_desc.data_size = size_c;
+        rbttext_face face = NULL;
+        if (font_c)
+            CHECK(rbttext_face_create(&face_desc, &face, NULL) == RBT_RESULT_OK);
+        uint32_t glyph = 0;
+        if (face && rbttext_face_find_glyph(face, 0x6F, &glyph) == RBT_RESULT_OK)
+            outlines = outline_crc(face, glyph, outlines);
+        rbttext_face_destroy(face);
+        free(font_c);
+    }
+
     // The CAD readers' arcs: awkward bulges and a fine tolerance in LFF;
     // octant, fractional and bulge arcs in SHX.
     uint32_t strokes = 0;
@@ -352,6 +494,7 @@ int main(int argc, char **argv)
                 variable = crc32_of(0, pixels, bytes);
             free(pixels);
             variable_least = least_edges(face, glyph, gd.pixels_per_em, gd.distance_range);
+            outlines = outline_crc(face, glyph, outlines);
         }
         rbttext_face_destroy(face);
         free(font_v);
@@ -363,6 +506,19 @@ int main(int argc, char **argv)
     printf("rbttext_bits_tests: variable 'a''s least max_edges: %u (expected %u)\n", variable_least,
            EXPECTED_VARIABLE_LEAST_EDGES);
     CHECK(variable_least == EXPECTED_VARIABLE_LEAST_EDGES);
+    printf("rbttext_bits_tests: outlines: CRC-32 %08X (expected %08X)\n", outlines, EXPECTED_OUTLINE_CRC);
+    CHECK(outlines == EXPECTED_OUTLINE_CRC);
+    for (int i = 0; i < 6; i++)
+    {
+        const SubsetCase *c = &subset_cases[i];
+        uint32_t crc = 0;
+        uint64_t size = 0;
+        CHECK(subset_crc(argv[1], c, &crc, &size));
+        printf("rbttext_bits_tests: subset of %s, face %u: CRC-32 %08X, %llu bytes (expected %08X, %u)\n", c->font,
+               c->index, crc, (unsigned long long)size, c->crc, c->size);
+        CHECK(crc == c->crc);
+        CHECK(size == c->size);
+    }
 
     free(saved);
     rbttext_atlas_destroy(atlas);

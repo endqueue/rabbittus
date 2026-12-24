@@ -10,9 +10,11 @@
  * samplers, over Carrottus GPU images.
  *
  * @par Threads
- * The rule is in rbtrendcontext.h ("Threads"). A texture, a view and a sampler
- * are each used by one caller at a time with everything else of their
- * instance. A texture's update, readback and resize calls record work and
+ * The rule is in rbtrendcontext.h ("Threads"). A texture, a view and a
+ * sampler are each used by one caller at a time with everything else of
+ * their instance, but rbtrend_sampler_create(), which may overlap
+ * any call on the instance but its destroy ("Making shaders and pipelines"
+ * there). A texture's update, readback and resize calls record work and
  * write the image layout Rend tracks for it, which
  * rbtrend_command_list_compile() reads and rbtrend_command_list_submit()
  * writes, so none of them overlaps a compile or submission of a list that
@@ -1313,6 +1315,12 @@ typedef struct rbtrend_sampler_t *rbtrend_sampler;
 
 /**
  * @brief Creates a sampler.
+ *
+ * Thread: may overlap any call on the same instance, and on any
+ * other instance of its device, but its own instance's destroy (card A88;
+ * rbtrendcontext.h, "Threads", "Making shaders and pipelines"). What it
+ * reads (@p desc) is the caller's to keep alive and unchanged until it
+ * returns.
  *
  * @param[in]  instance    Instance whose device the sampler is created on.
  * @param[in]  desc        Sampler configuration. Only read during the call.

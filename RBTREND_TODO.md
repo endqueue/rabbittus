@@ -7665,6 +7665,12 @@ Drafted 2026-12-22, for approval: `rbtrend_concurrent_pipelines_draft.h` version
 
 **Approved by you 2026-12-22**, version 5 as written (card A118), its questions answered as recommended (the record's "For the user"). Built after card S100. Every session building it checks the SHA-256 above first and stops on a mismatch. Binding sets and materials off the instance's caller: card A119.
 
+**Built on the Fedora desktop 2026-12-24** (in `bot1`), the draft in `drafts/built/rbtrend_concurrent_pipelines_draft.h`. The six creates of shaders, binding layouts, samplers and pipelines may overlap any call on their instance but its destroy (`rbtrendcontext.h`, "Making shaders and pipelines"); no declaration changed (`abi.txt` the same). No lock of Rend's is held across a Carrottus GPU call or an allocation in them. Tests: `rbtoverlap_tests` (`test_making_guard`, the getters, the six creates), and rabbittustests' `test_concurrent_pipelines`, `rbtrend_concurrent_hold_tests`, `rbtrend_concurrent_allocfail_tests`, on RADV and llvmpipe, under the validation layer, ASan and TSan. Results: `../prompts/owed_builds_28_a88_record.md`.
+
+- **Not verified yet:** D3D12 (Windows, at the user's call) and Metal (the Mac's pass).
+- **What a worker costs the drawing thread** (`rabbittustests/tools/rbtrend_concurrent_bench.cpp`): **Not measured yet**: the machine was never quiet (2026-12-24, the main workspace's suites running). By hand, Release, nothing else running, each prints no workers, eight, none: `MESA_SHADER_CACHE_DISABLE=true rbtrend_concurrent_bench`; the same with `VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`; and with neither. It says whether RADV, Mesa's cache or the layer hold a submission during a compile; where the frame moves, `perf` or `strace` says which wait.
+- **Seen while writing it:** what a worker destroys is freed by the drawing thread, all of it in one `rbtrend_instance_next_frame()`. Workers that make and destroy pipelines without a pause, each answered from the driver's cache and so in microseconds, outran it from two workers on, and the frame grew without end. Real compiles didn't.
+
 ### 75. The path tracer reads opacity, transmission and textures (card A90, decided 2026-12-01 with you: as recommended)
 
 Decided yes: a draft of its own; until it lands the tracer stays opaque and untextured, and a caller says so. Approved as a draft before it is built (card X21).
@@ -7711,7 +7717,7 @@ Card A92's mask adds two pipelines to it (`RBTREND_COMMAND_LIT_CASCADE_MASK`).
 
 ### 81. A batch's records written once, and a transient chunk not lost (card A124, decided 2026-12-23 with you: a)
 
-Owed, internal, no draft: `rbtrend_batch_next()` zeroes a record in mapped upload memory before its fields are written over it, out of order (`src/render/rbtrendbatch.cpp`): built on the stack and copied whole instead; and a span larger than a chunk moves `frame.current` past empty chunks in `rbtrend_transient_take()` (`src/render/rbtrendtransient.cpp`), one chunk more kept each such frame until `transient_memory_limit`: left where it was instead; and an ordinary span refused by the limit loses the current chunk's room the same way: a refused take changes nothing (the user's yes, the same day). Each test seen failing first.
+Internal, no draft, no public change. **Built on the Fedora desktop 2026-12-23:** a batch's record is built whole on the stack and copied once into the mapped span (`rbtrend_batch_push_record()`, `src/render/rbtrendbatch.cpp`), where it was zeroed there and its fields written over it; and in `rbtrend_transient_take()` (`src/render/rbtrendtransient.cpp`) a span larger than a chunk leaves `frame.current` where it was, where it cost a chunk more, kept, each such frame until `transient_memory_limit`; and so does an ordinary span refused (the user's yes, the same day). Tests: rabbittustests' `test_transient_large_spans` and `test_transient_refused_span`, each seen failing first. A frame of 109,961 glyphs, Release, RX 7800 XT (RADV), five runs each: median 18.1 to 18.9 ms before, 13.1 to 13.6 after; the longest of 480 29.2 to 35.2 before, 16.5 to 18.8 after (`../prompts/owed_builds_24_a124_record.md`). Not verified yet: D3D12 and Metal (the same code on every backend), at their port passes.
 
 
 ## A pass's viewport and scissor (card S110, decided 2026-12-16 with the user: a)

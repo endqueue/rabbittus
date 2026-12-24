@@ -22,6 +22,7 @@
 // to write them out for a font tool to check.
 
 #include "text/rbttext.h"
+#include "rbttext_sfnt_read.h"
 #include <math.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -5411,6 +5412,1948 @@ static void test_edges_varc(void)
     printf("  the VARC glyph refused at 1,000 edges in %.4f s of CPU\n", (double)(end - start) / CLOCKS_PER_SEC);
 }
 
+// ---- A glyph's outline (card A111) --------------------------------------------
+
+// Past every glyph of the test fonts but the VARC ones made to be large.
+#define OUTLINE_TEST_SEGMENTS (1u << 14)
+#define OUTLINE_COUNT_SENTINEL 0xA5A5A5A5u
+
+static RBTTEXT_OUTLINE_SEGMENT outline_a[OUTLINE_TEST_SEGMENTS + 1];
+static RBTTEXT_OUTLINE_SEGMENT outline_b[OUTLINE_TEST_SEGMENTS + 1];
+
+static void mark_segments(RBTTEXT_OUTLINE_SEGMENT *segments, uint32_t count)
+{
+    memset(segments, 0xA5, count * sizeof(*segments));
+}
+
+static bool segments_marked(const RBTTEXT_OUTLINE_SEGMENT *segments, uint32_t count)
+{
+    const uint8_t *bytes = (const uint8_t *)segments;
+    for (size_t i = 0; i < count * sizeof(*segments); i++)
+    {
+        if (bytes[i] != 0xA5)
+            return false;
+    }
+    return true;
+}
+
+// One call that must be refused as [expected], [out_count] left at
+// [expected_count], the array untouched and the message holding [needle].
+static void expect_outline_refused(rbttext_face face, uint32_t glyph, uint32_t max_segments, uint32_t capacity,
+                                   RBT_RESULT expected, uint32_t expected_count, const char *needle, int line)
+{
+    RBTTEXT_OUTLINE_SEGMENT marked[8];
+    RBTTEXT_OUTLINE_SEGMENT *segments = capacity > 8 ? outline_a : marked;
+    const uint32_t room = capacity > 8 ? OUTLINE_TEST_SEGMENTS : 8;
+    mark_segments(segments, room);
+    uint32_t count = OUTLINE_COUNT_SENTINEL;
+    RBTTEXT_ERROR error;
+    error.message[0] = '\0';
+    RBT_RESULT result = rbttext_face_get_glyph_outline(face, glyph, max_segments, segments, capacity, &count, &error);
+    if (result != expected || count != expected_count || !segments_marked(segments, room) ||
+        strstr(error.message, needle) == NULL)
+    {
+        printf("FAIL %s (%s:%d): glyph %u at max_segments %u, capacity %u: expected %d, count %u, \"%s\"; got %d, "
+               "count %u, \"%s\"%s\n",
+               current_test, __FILE__, line, glyph, max_segments, capacity, (int)expected, expected_count, needle,
+               (int)result, count, error.message, segments_marked(segments, room) ? "" : ", the array written");
+        failures++;
+    }
+}
+
+// Refused alike when only counted and when filled.
+static void expect_no_outline(rbttext_face face, uint32_t glyph, uint32_t max_segments, RBT_RESULT expected,
+                              uint32_t expected_count, const char *needle, int line)
+{
+    expect_outline_refused(face, glyph, max_segments, 0, expected, expected_count, needle, line);
+    expect_outline_refused(face, glyph, max_segments, 8, expected, expected_count, needle, line);
+    expect_outline_refused(face, glyph, max_segments, OUTLINE_TEST_SEGMENTS, expected, expected_count, needle, line);
+}
+
+// A glyph that is OK with no segments, counted and filled.
+static void expect_empty_outline(rbttext_face face, uint32_t glyph, int line)
+{
+    for (uint32_t capacity = 0; capacity <= 8; capacity += 8)
+    {
+        RBTTEXT_OUTLINE_SEGMENT marked[8];
+        mark_segments(marked, 8);
+        uint32_t count = OUTLINE_COUNT_SENTINEL;
+        RBTTEXT_ERROR error;
+        RBT_RESULT result = rbttext_face_get_glyph_outline(face, glyph, 1, marked, capacity, &count, &error);
+        if (result != RBT_RESULT_OK || count != 0 || !segments_marked(marked, 8) || error.message[0] != '\0')
+        {
+            printf("FAIL %s (%s:%d): glyph %u, capacity %u: expected OK, count 0; got %d, count %u, \"%s\"\n",
+                   current_test, __FILE__, line, glyph, capacity, (int)result, count, error.message);
+            failures++;
+        }
+    }
+}
+
+// The glyph's outline counted, then filled into [out] (OUTLINE_TEST_SEGMENTS
+// and one more long), the elements past the count still marked: its count,
+// or 0 with a failure.
+static uint32_t take_outline(rbttext_face face, uint32_t glyph, RBTTEXT_OUTLINE_SEGMENT *out, int line)
+{
+    uint32_t counted = OUTLINE_COUNT_SENTINEL, filled = OUTLINE_COUNT_SENTINEL;
+    RBTTEXT_ERROR error;
+    mark_segments(out, OUTLINE_TEST_SEGMENTS + 1);
+    RBT_RESULT count_result =
+        rbttext_face_get_glyph_outline(face, glyph, OUTLINE_TEST_SEGMENTS, out, 0, &counted, &error);
+    const bool untouched = segments_marked(out, OUTLINE_TEST_SEGMENTS + 1);
+    const uint32_t null_counted_before = counted;
+    if (count_result == RBT_RESULT_OK)
+        count_result = rbttext_face_get_glyph_outline(face, glyph, OUTLINE_TEST_SEGMENTS, NULL, 0, &counted, NULL);
+    RBT_RESULT result = count_result;
+    if (count_result == RBT_RESULT_OK)
+        result = rbttext_face_get_glyph_outline(face, glyph, OUTLINE_TEST_SEGMENTS, out, OUTLINE_TEST_SEGMENTS, &filled,
+                                                &error);
+    if (result != RBT_RESULT_OK || !untouched || counted != null_counted_before || filled != counted ||
+        !segments_marked(out + filled, OUTLINE_TEST_SEGMENTS + 1 - filled))
+    {
+        printf("FAIL %s (%s:%d): glyph %u's outline: result %d, counted %u then %u, filled %u, \"%s\"\n", current_test,
+               __FILE__, line, glyph, (int)result, null_counted_before, counted, filled,
+               result == RBT_RESULT_OK ? "" : error.message);
+        failures++;
+        return 0;
+    }
+    return filled;
+}
+
+static bool positive_zero(float v)
+{
+    uint32_t bits;
+    memcpy(&bits, &v, sizeof(bits));
+    return bits == 0;
+}
+
+static bool finite_point(float x, float y)
+{
+    // Never -0: every zero is written +0.
+    return isfinite(x) && isfinite(y) && (x != 0.0f || positive_zero(x)) && (y != 0.0f || positive_zero(y));
+}
+
+// The outline's form: each contour a MOVE, at least one segment and a
+// CLOSE, the last segment ending at the MOVE's bits; every point finite and
+// every unused field 0. [*out_drawn]: its LINE, QUADRATIC and CUBIC segments.
+static bool well_formed(const RBTTEXT_OUTLINE_SEGMENT *s, uint32_t count, uint32_t *out_drawn)
+{
+    uint32_t drawn = 0, in_contour = 0;
+    bool open = false;
+    float start[2] = {0, 0}, last[2] = {0, 0};
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const bool none1 = positive_zero(s[i].x1) && positive_zero(s[i].y1);
+        const bool none2 = positive_zero(s[i].x2) && positive_zero(s[i].y2);
+        if (!finite_point(s[i].x1, s[i].y1) || !finite_point(s[i].x2, s[i].y2) || !finite_point(s[i].x, s[i].y))
+            return false;
+        switch (s[i].kind)
+        {
+        case RBTTEXT_OUTLINE_SEGMENT_KIND_MOVE:
+            if (open || !none1 || !none2)
+                return false;
+            open = true;
+            in_contour = 0;
+            start[0] = s[i].x;
+            start[1] = s[i].y;
+            break;
+        case RBTTEXT_OUTLINE_SEGMENT_KIND_LINE:
+            if (!open || !none1 || !none2)
+                return false;
+            in_contour++;
+            break;
+        case RBTTEXT_OUTLINE_SEGMENT_KIND_QUADRATIC:
+            if (!open || !none2)
+                return false;
+            in_contour++;
+            break;
+        case RBTTEXT_OUTLINE_SEGMENT_KIND_CUBIC:
+            if (!open)
+                return false;
+            in_contour++;
+            break;
+        case RBTTEXT_OUTLINE_SEGMENT_KIND_CLOSE:
+            if (!open || in_contour == 0 || !none1 || !none2 || !positive_zero(s[i].x) || !positive_zero(s[i].y))
+                return false;
+            if (memcmp(start, last, sizeof(start)) != 0)
+                return false;
+            drawn += in_contour;
+            open = false;
+            break;
+        default:
+            return false;
+        }
+        last[0] = s[i].x;
+        last[1] = s[i].y;
+    }
+    *out_drawn = drawn;
+    return !open;
+}
+
+static void expect_segments(const RBTTEXT_OUTLINE_SEGMENT *got, uint32_t got_count,
+                            const RBTTEXT_OUTLINE_SEGMENT *expected, uint32_t expected_count, int line)
+{
+    if (got_count == expected_count && memcmp(got, expected, expected_count * sizeof(*expected)) == 0)
+        return;
+    printf("FAIL %s (%s:%d): expected %u segments, got %u:\n", current_test, __FILE__, line, expected_count, got_count);
+    for (uint32_t i = 0; i < got_count && i < 32; i++)
+        printf("  %u: kind %d (%g, %g) (%g, %g) (%g, %g)\n", i, (int)got[i].kind, got[i].x1, got[i].y1, got[i].x2,
+               got[i].y2, got[i].x, got[i].y);
+    failures++;
+}
+
+// Twice the signed area of a contour's end points: above 0 counter-clockwise.
+static double contour_turn(const RBTTEXT_OUTLINE_SEGMENT *s, uint32_t first)
+{
+    double turn = 0.0;
+    for (uint32_t i = first + 1; s[i].kind != RBTTEXT_OUTLINE_SEGMENT_KIND_CLOSE; i++)
+        turn += (double)s[i - 1].x * s[i].y - (double)s[i].x * s[i - 1].y;
+    return turn;
+}
+
+#define OUTLINE_MOVE(px, py) {RBTTEXT_OUTLINE_SEGMENT_KIND_MOVE, 0, 0, 0, 0, px, py}
+#define OUTLINE_LINE(px, py) {RBTTEXT_OUTLINE_SEGMENT_KIND_LINE, 0, 0, 0, 0, px, py}
+#define OUTLINE_QUAD(cx, cy, px, py) {RBTTEXT_OUTLINE_SEGMENT_KIND_QUADRATIC, cx, cy, 0, 0, px, py}
+#define OUTLINE_CUBIC(ax, ay, bx, by, px, py) {RBTTEXT_OUTLINE_SEGMENT_KIND_CUBIC, ax, ay, bx, by, px, py}
+#define OUTLINE_CLOSE {RBTTEXT_OUTLINE_SEGMENT_KIND_CLOSE, 0, 0, 0, 0, 0, 0}
+
+// Font A's 'a' and the edges font's square, in the fonts' order.
+static const RBTTEXT_OUTLINE_SEGMENT square_segments[6] = {
+    OUTLINE_MOVE(64, 0), OUTLINE_LINE(64, 384), OUTLINE_LINE(448, 384), OUTLINE_LINE(448, 0), OUTLINE_LINE(64, 0),
+    OUTLINE_CLOSE};
+
+// A face of the data folder's [name], its bytes in tracked memory, at
+// [variation] when not NULL; NULL with a failure.
+static rbttext_face open_data_face_at(const char *name, const RBTTEXT_VARIATION *variation)
+{
+    size_t size = 0;
+    uint8_t *font = read_data(name, &size);
+    CHECK(font != NULL);
+    if (!font)
+        return NULL;
+    RBTTEXT_FACE_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.base.type = RBT_STRUCT_TYPE_TEXT_FACE_DESC;
+    desc.data = font;
+    desc.data_size = size;
+    desc.copy_data = true;
+    desc.variations = variation;
+    desc.variation_count = variation ? 1 : 0;
+    loose_caps(&desc);
+    rbttext_face face = NULL;
+    RBTTEXT_ERROR error;
+    RBT_RESULT result = rbttext_face_create(&desc, &face, &error);
+    CHECK(result == RBT_RESULT_OK);
+    if (result != RBT_RESULT_OK)
+        printf("  %s: %s\n", name, error.message);
+    free(font);
+    track_face(face);
+    return face;
+}
+
+static rbttext_face open_data_face(const char *name)
+{
+    return open_data_face_at(name, NULL);
+}
+
+static uint32_t glyph_of(rbttext_face face, uint32_t codepoint)
+{
+    uint32_t glyph = 0;
+    CHECK(rbttext_face_find_glyph(face, codepoint, &glyph) == RBT_RESULT_OK);
+    return glyph;
+}
+
+static uint32_t glyph_count_of(rbttext_face face)
+{
+    RBTTEXT_FACE_METRICS metrics;
+    memset(&metrics, 0, sizeof(metrics));
+    metrics.base.type = RBT_STRUCT_TYPE_TEXT_FACE_METRICS;
+    CHECK(rbttext_face_get_metrics(face, &metrics) == RBT_RESULT_OK);
+    return metrics.glyph_count;
+}
+
+static void test_outline_arguments(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    RBTTEXT_STROKE_FACE_DESC sd = stroke_desc();
+    rbttext_face stroke = NULL;
+    CHECK(rbttext_face_create_stroke(&sd, &stroke, NULL) == RBT_RESULT_OK);
+    track_face(stroke);
+    if (!a || !stroke)
+        return;
+    const RBT_RESULT invalid = RBT_RESULT_INVALID_ARGUMENT;
+    expect_outline_refused(NULL, A_LOWER_A, 6, 6, invalid, 0, "face is null", __LINE__);
+    expect_outline_refused(stroke, 1, 6, 6, invalid, 0, "stroke face", __LINE__);
+    expect_outline_refused(a, A_LOWER_A, 0, 6, invalid, 0, "max_segments is 0", __LINE__);
+    expect_outline_refused(a, 9, 6, 6, RBT_RESULT_NOT_FOUND, 0, "glyph 9 is past", __LINE__);
+    expect_outline_refused(a, UINT32_MAX, 6, 6, RBT_RESULT_NOT_FOUND, 0, "glyph 4294967295 is past", __LINE__);
+    // In parameter order: the face, the glyph, then max_segments.
+    expect_outline_refused(stroke, 9, 0, 6, invalid, 0, "stroke face", __LINE__);
+    expect_outline_refused(a, 9, 0, 6, RBT_RESULT_NOT_FOUND, 0, "glyph 9 is past", __LINE__);
+
+    RBTTEXT_ERROR error;
+    uint32_t count = OUTLINE_COUNT_SENTINEL;
+    CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, 6, NULL, 1, &count, &error) == invalid);
+    CHECK(count == 0);
+    CHECK(strstr(error.message, "segments is null") != NULL);
+    count = OUTLINE_COUNT_SENTINEL;
+    CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, 0, NULL, 1, &count, &error) == invalid);
+    CHECK(count == 0);
+    CHECK(strstr(error.message, "max_segments is 0") != NULL);
+    RBTTEXT_OUTLINE_SEGMENT marked[6];
+    mark_segments(marked, 6);
+    CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, 6, marked, 6, NULL, &error) == invalid);
+    CHECK(strstr(error.message, "out_count is null") != NULL);
+    CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, 6, NULL, 1, NULL, &error) == invalid);
+    CHECK(strstr(error.message, "segments is null") != NULL);
+    CHECK(segments_marked(marked, 6));
+    // With no error to fill.
+    CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, 0, marked, 6, &count, NULL) == invalid);
+}
+
+static void test_outline_square(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    if (!a)
+        return;
+    uint32_t count = OUTLINE_COUNT_SENTINEL;
+    CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, UINT32_MAX, NULL, 0, &count, NULL) == RBT_RESULT_OK);
+    CHECK(count == 6);
+    const uint32_t capacities[2] = {6, 100};
+    for (int i = 0; i < 2; i++)
+    {
+        RBTTEXT_OUTLINE_SEGMENT segments[101];
+        mark_segments(segments, 101);
+        count = OUTLINE_COUNT_SENTINEL;
+        RBTTEXT_ERROR error;
+        CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, UINT32_MAX, segments, capacities[i], &count, &error) ==
+              RBT_RESULT_OK);
+        CHECK(error.message[0] == '\0');
+        if (count <= 100)
+        {
+            expect_segments(segments, count, square_segments, 6, __LINE__);
+            CHECK(segments_marked(segments + count, 101 - count));
+        }
+    }
+}
+
+static void test_outline_quadratic(void)
+{
+    rbttext_face e = edges_face();
+    if (!e)
+        return;
+    static const RBTTEXT_OUTLINE_SEGMENT quad[3] = {OUTLINE_MOVE(64, 0), OUTLINE_QUAD(256, 384, 64, 0), OUTLINE_CLOSE};
+    static const RBTTEXT_OUTLINE_SEGMENT tear[4] = {OUTLINE_MOVE(64, 0), OUTLINE_QUAD(256, 384, 448, 0),
+                                                    OUTLINE_LINE(64, 0), OUTLINE_CLOSE};
+    uint32_t count = take_outline(e, E_QUAD, outline_a, __LINE__);
+    expect_segments(outline_a, count, quad, 3, __LINE__);
+    count = take_outline(e, E_TEAR, outline_a, __LINE__);
+    expect_segments(outline_a, count, tear, 4, __LINE__);
+
+    // A point TrueType implies halfway between two off-curve ones, and none
+    // finer than a half.
+    rbttext_face v = open_data_face("rbttext_variable_abc.ttf");
+    if (!v)
+        return;
+    count = take_outline(v, glyph_of(v, 0x61), outline_a, __LINE__);
+    uint32_t halves = 0, finer = 0;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const float values[2] = {outline_a[i].x, outline_a[i].y};
+        for (int k = 0; k < 2; k++)
+        {
+            const float twice = values[k] * 2.0f;
+            if (twice != floorf(twice))
+                finer++;
+            else if (values[k] != floorf(values[k]))
+                halves++;
+        }
+    }
+    CHECK(halves > 0);
+    CHECK(finer == 0);
+}
+
+static void test_outline_cubic(void)
+{
+    static const RBTTEXT_OUTLINE_SEGMENT square[6] = {OUTLINE_MOVE(64, 0),     OUTLINE_LINE(448, 0),
+                                                      OUTLINE_LINE(448, 384), OUTLINE_LINE(64, 384),
+                                                      OUTLINE_LINE(64, 0),    OUTLINE_CLOSE};
+    static const RBTTEXT_OUTLINE_SEGMENT o[12] = {OUTLINE_MOVE(256, 0),
+                                                  OUTLINE_CUBIC(400, 0, 448, 100, 448, 192),
+                                                  OUTLINE_CUBIC(448, 300, 400, 384, 256, 384),
+                                                  OUTLINE_CUBIC(100, 384, 64, 300, 64, 192),
+                                                  OUTLINE_CUBIC(64, 100, 100, 0, 256, 0),
+                                                  OUTLINE_CLOSE,
+                                                  OUTLINE_MOVE(256, 64),
+                                                  OUTLINE_CUBIC(150, 64, 128, 120, 128, 192),
+                                                  OUTLINE_CUBIC(128, 260, 150, 320, 256, 320),
+                                                  OUTLINE_CUBIC(360, 320, 384, 260, 384, 192),
+                                                  OUTLINE_CUBIC(384, 120, 360, 64, 256, 64),
+                                                  OUTLINE_CLOSE};
+    static const char *const names[2] = {"rbttext_test_cff.otf", "rbttext_test_cff2.otf"};
+    for (int i = 0; i < 2; i++)
+    {
+        rbttext_face face = open_data_face(names[i]);
+        if (!face)
+            continue;
+        uint32_t count = take_outline(face, glyph_of(face, 0x61), outline_a, __LINE__);
+        expect_segments(outline_a, count, square, 6, __LINE__);
+        if (count == 6)
+            CHECK(contour_turn(outline_a, 0) > 0.0);
+        count = take_outline(face, glyph_of(face, 0x6F), outline_a, __LINE__);
+        expect_segments(outline_a, count, o, 12, __LINE__);
+        if (count == 12)
+        {
+            CHECK(contour_turn(outline_a, 0) > 0.0); // the outer contour, counter-clockwise
+            CHECK(contour_turn(outline_a, 6) < 0.0);
+        }
+    }
+    // TrueType's outer contour the other way.
+    CHECK(contour_turn(square_segments, 0) < 0.0);
+}
+
+static void test_outline_variable(void)
+{
+    const RBTTEXT_VARIATION weight = {0x77676874u, 432.7f};
+    rbttext_face plain = open_data_face("rbttext_variable_abc.ttf");
+    rbttext_face varied = open_data_face_at("rbttext_variable_abc.ttf", &weight);
+    if (!plain || !varied)
+        return;
+    const uint32_t glyph = glyph_of(varied, 0x61);
+    const uint32_t plain_count = take_outline(plain, glyph, outline_b, __LINE__);
+    const uint32_t count = take_outline(varied, glyph, outline_a, __LINE__);
+    uint32_t finer = 0;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const float twice = outline_a[i].x * 2.0f;
+        if (twice != floorf(twice))
+            finer++;
+    }
+    CHECK(finer > 0); // the deltas' fractions, unrounded
+    CHECK(count == plain_count); // the same points, moved
+    if (count == plain_count)
+        CHECK(count == 0 || memcmp(outline_a, outline_b, count * sizeof(outline_a[0])) != 0);
+}
+
+static void test_outline_empty(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    rbttext_face cff = open_data_face("rbttext_test_cff.otf");
+    rbttext_face cff2 = open_data_face("rbttext_test_cff2.otf");
+    if (!a || !cff || !cff2)
+        return;
+    expect_empty_outline(a, A_SPACE, __LINE__);
+    expect_empty_outline(cff, 0, __LINE__); // its .notdef draws nothing
+    expect_empty_outline(cff, glyph_of(cff, 0x20), __LINE__);
+    expect_empty_outline(cff2, 0, __LINE__);
+    expect_empty_outline(cff2, glyph_of(cff2, 0x20), __LINE__);
+    // Empty by design, told from a glyph that draws.
+    CHECK(take_outline(a, A_LOWER_A, outline_a, __LINE__) == 6);
+}
+
+static void test_outline_colour(void)
+{
+    rbttext_face color = open_data_face("rbttext_test_color.ttf");
+    rbttext_face cbdt = open_data_face("rbttext_test_cbdt.ttf");
+    if (!color || !cbdt)
+        return;
+    static const char none[] = "acde"; // COLR version 0, CBDT, COLR version 1, sbix
+    for (int i = 0; i < 4; i++)
+        expect_no_outline(color, glyph_of(color, (uint32_t)none[i]), 6, RBT_RESULT_UNSUPPORTED, 0, "bitmap or colour",
+                          __LINE__);
+    const uint32_t count = take_outline(color, glyph_of(color, 'b'), outline_a, __LINE__);
+    expect_segments(outline_a, count, square_segments, 6, __LINE__);
+    expect_empty_outline(color, glyph_of(color, 'f'), __LINE__); // no PNG: not told from a space
+    expect_empty_outline(color, 0, __LINE__);
+    // No outline table: every glyph, the space too.
+    expect_no_outline(cbdt, glyph_of(cbdt, 'c'), 6, RBT_RESULT_UNSUPPORTED, 0, "no outlines", __LINE__);
+    expect_no_outline(cbdt, glyph_of(cbdt, ' '), 6, RBT_RESULT_UNSUPPORTED, 0, "no outlines", __LINE__);
+}
+
+// Font A with the end of 'a''s glyf data at [bytes] past its start (its
+// next loca offset; loca is long here).
+static void cut_glyph(Bytes *out, uint32_t bytes)
+{
+    *out = font_a;
+    const uint32_t record = find_record(out, 0, "loca");
+    CHECK(record != 0);
+    if (!record)
+        return;
+    const uint32_t loca = get32(out, record + 8);
+    set32(out, loca + (A_LOWER_A + 1) * 4, get32(out, loca + A_LOWER_A * 4) + bytes);
+}
+
+static void test_outline_failed(void)
+{
+    static Bytes cut;
+    // Past the header (10 bytes), the contour's end, the instructions' size
+    // and the flags (8 bytes), into the coordinates.
+    cut_glyph(&cut, 20);
+    rbttext_face face = open_face(&cut, 0);
+    if (face)
+    {
+        expect_no_outline(face, A_LOWER_A, 6, RBT_RESULT_TEXT_NOT_A_FONT, 0, "can't be read", __LINE__);
+        CHECK(take_outline(face, A_LOWER_F, outline_a, __LINE__) == 6); // the others as they were
+    }
+    cut_glyph(&cut, 8); // inside its header: HarfBuzz draws it as empty
+    static Bytes header;
+    header = cut;
+    face = open_face(&header, 0);
+    if (face)
+        expect_empty_outline(face, A_LOWER_A, __LINE__);
+
+    // The CFF square's charstring: its rmoveto (21, after 64 and 0) made a
+    // callsubr (10) of a subroutine the font doesn't have.
+    size_t size = 0;
+    uint8_t *cff = read_data("rbttext_test_cff.otf", &size);
+    CHECK(cff != NULL);
+    if (!cff)
+        return;
+    static const uint8_t square_start[4] = {139 + 64, 22, 0xF8, 0x14}; // 64 hmoveto 384
+    uint32_t broken = 0;
+    for (size_t i = 0; i + sizeof(square_start) <= size; i++)
+    {
+        if (memcmp(cff + i, square_start, sizeof(square_start)) == 0)
+        {
+            cff[i + 1] = 10; // callsubr, and the font has none
+            broken++;
+        }
+    }
+    CHECK(broken == 1);
+    static Bytes broken_cff;
+    memset(&broken_cff, 0, sizeof(broken_cff));
+    CHECK(size <= sizeof(broken_cff.data));
+    if (size <= sizeof(broken_cff.data))
+    {
+        memcpy(broken_cff.data, cff, size);
+        broken_cff.size = (uint32_t)size;
+    }
+    free(cff);
+    face = open_face(&broken_cff, 0);
+    if (face)
+        expect_no_outline(face, glyph_of(face, 0x61), 6, RBT_RESULT_TEXT_NOT_A_FONT, 0, "can't be read", __LINE__);
+}
+
+static void test_outline_budget(void)
+{
+    rbttext_face face = open_data_face("rbttext_varc_budget.ttf");
+    if (!face)
+        return;
+    const uint32_t glyph = glyph_of(face, 0x61);
+    expect_no_outline(face, glyph, 1u << 18, RBT_RESULT_LIMIT, 0, "work budget", __LINE__);
+    // Generation draws what HarfBuzz gave before the budget ran out.
+    RBTTEXT_ERROR error;
+    CHECK(size_pass(face, glyph, 1u << 18, &error) == RBT_RESULT_OK);
+}
+
+static void test_outline_cap(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    rbttext_face e = edges_face();
+    if (!a || !e)
+        return;
+    expect_no_outline(a, A_LOWER_A, 5, RBT_RESULT_LIMIT, UINT32_MAX,
+                      "glyph 2's outline is over max_segments of 5 segments", __LINE__);
+    expect_no_outline(a, A_LOWER_A, 1, RBT_RESULT_LIMIT, UINT32_MAX,
+                      "glyph 2's outline is over max_segments of 1 segments", __LINE__);
+    RBTTEXT_OUTLINE_SEGMENT segments[6];
+    uint32_t count = OUTLINE_COUNT_SENTINEL;
+    CHECK(rbttext_face_get_glyph_outline(a, A_LOWER_A, 6, segments, 6, &count, NULL) == RBT_RESULT_OK);
+    CHECK(count == 6);
+    // Each of the 5,000 one-point contours is drawn as a line of no length,
+    // kept as the font's (its edges, which the atlas drops, are none); then
+    // the square.
+    const uint32_t kept = 3 * E_EMPTY_CONTOURS;
+    expect_no_outline(e, E_EMPTY_SQUARE, kept + 5, RBT_RESULT_LIMIT, UINT32_MAX,
+                      "glyph 6's outline is over max_segments of 15005 segments", __LINE__);
+    count = OUTLINE_COUNT_SENTINEL;
+    CHECK(rbttext_face_get_glyph_outline(e, E_EMPTY_SQUARE, kept + 6, outline_a, kept + 6, &count, NULL) ==
+          RBT_RESULT_OK);
+    CHECK(count == kept + 6);
+    if (count == kept + 6)
+    {
+        static const RBTTEXT_OUTLINE_SEGMENT point_segments[3] = {
+            {RBTTEXT_OUTLINE_SEGMENT_KIND_MOVE, 0, 0, 0, 0, 256, 192},
+            {RBTTEXT_OUTLINE_SEGMENT_KIND_LINE, 0, 0, 0, 0, 256, 192},
+            {RBTTEXT_OUTLINE_SEGMENT_KIND_CLOSE, 0, 0, 0, 0, 0, 0},
+        };
+        expect_segments(outline_a, 3, point_segments, 3, __LINE__);
+        expect_segments(outline_a + kept, 6, square_segments, 6, __LINE__);
+    }
+}
+
+static void test_outline_capacity(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    if (!a)
+        return;
+    expect_outline_refused(a, A_LOWER_A, 6, 5, RBT_RESULT_LIMIT, 6, "capacity of 5", __LINE__);
+    expect_outline_refused(a, A_LOWER_A, UINT32_MAX, 1, RBT_RESULT_LIMIT, 6, "capacity of 1", __LINE__);
+    // The cap first.
+    expect_outline_refused(a, A_LOWER_A, 5, 5, RBT_RESULT_LIMIT, UINT32_MAX, "max_segments of 5", __LINE__);
+}
+
+static void test_outline_not_finite(void)
+{
+    rbttext_face face = open_data_face("rbttext_varc_huge.ttf");
+    if (!face)
+        return;
+    const uint32_t glyph = glyph_of(face, 0x61);
+    expect_no_outline(face, glyph, 64, RBT_RESULT_TEXT_NOT_A_FONT, 0, "finite", __LINE__);
+    // Over the cap first: its count is under 64 and over 1.
+    expect_no_outline(face, glyph, 1, RBT_RESULT_LIMIT, UINT32_MAX, "max_segments of 1", __LINE__);
+    // Generation's answer to the same glyph, as it stands (card A114).
+    RBTTEXT_ERROR error;
+    CHECK(size_pass(face, glyph, 64, &error) == RBT_RESULT_INVALID_ARGUMENT);
+    CHECK(strstr(error.message, "pixels_per_em") != NULL);
+}
+
+// Every glyph of [face] but [skipped]: count then fill alike, twice the
+// same bytes, each contour closed exactly, and generation OK at three times
+// its segments. Returns how many were OK.
+static uint32_t check_every_outline(rbttext_face face, uint32_t skipped, bool edges)
+{
+    uint32_t taken = 0;
+    const uint32_t glyph_count = glyph_count_of(face);
+    for (uint32_t g = 0; g < glyph_count; g++)
+    {
+        if (g == skipped)
+            continue;
+        uint32_t counted = OUTLINE_COUNT_SENTINEL;
+        RBT_RESULT result =
+            rbttext_face_get_glyph_outline(face, g, OUTLINE_TEST_SEGMENTS, NULL, 0, &counted, NULL);
+        if (result == RBT_RESULT_UNSUPPORTED)
+            continue; // the colour fonts'
+        const uint32_t count = take_outline(face, g, outline_a, __LINE__);
+        const uint32_t again = take_outline(face, g, outline_b, __LINE__);
+        CHECK(count == counted);
+        CHECK(again == count);
+        CHECK(memcmp(outline_a, outline_b, count * sizeof(outline_a[0])) == 0);
+        uint32_t drawn = 0;
+        CHECK(well_formed(outline_a, count, &drawn));
+        if (count)
+            taken++;
+        if (!edges)
+            continue;
+        RBTTEXT_ERROR error;
+        CHECK(size_pass(face, g, drawn ? 3 * drawn : 1, &error) == RBT_RESULT_OK);
+        if (count)
+            CHECK(size_pass(face, g, 3 * count, &error) == RBT_RESULT_OK);
+    }
+    return taken;
+}
+
+static void every_outline(bool edges)
+{
+    static const struct
+    {
+        const char *name;
+        uint32_t skipped_codepoint; // the VARC glyph too large to fill, refused or not finite; 0 for none
+        uint32_t taken;             // the glyphs that draw
+    } fonts[] = {
+        {"rbttext_test_a.ttf", 0, 8},         {"rbttext_test_b.ttf", 0, 6},     {"rbttext_test_edges.ttf", 0, 7},
+        {"rbttext_variable_abc.ttf", 0, 3},   {"rbttext_test_cff.otf", 0, 2},   {"rbttext_test_cff2.otf", 0, 2},
+        {"rbttext_test_color.ttf", 0, 2},     {"rbttext_test_cbdt.ttf", 0, 0},  {"rbttext_varc_edges.ttf", 0x61, 1},
+    };
+    for (size_t i = 0; i < sizeof(fonts) / sizeof(fonts[0]); i++)
+    {
+        rbttext_face face = open_data_face(fonts[i].name);
+        if (!face)
+            continue;
+        const uint32_t skipped = fonts[i].skipped_codepoint ? glyph_of(face, fonts[i].skipped_codepoint) : UINT32_MAX;
+        const uint32_t taken = check_every_outline(face, skipped, edges);
+        if (taken != fonts[i].taken)
+        {
+            printf("FAIL %s: %s: expected %u glyphs that draw, got %u\n", current_test, fonts[i].name, fonts[i].taken,
+                   taken);
+            failures++;
+        }
+    }
+    // The variable font between its masters.
+    const RBTTEXT_VARIATION weight = {0x77676874u, 637.0f};
+    rbttext_face varied = open_data_face_at("rbttext_variable_abc.ttf", &weight);
+    if (varied)
+        CHECK(check_every_outline(varied, UINT32_MAX, edges) >= 3);
+    // The budget font's leaf, 300 components of nothing and a square.
+    rbttext_face budget = open_data_face("rbttext_varc_budget.ttf");
+    if (budget)
+    {
+        const uint32_t count = take_outline(budget, 3, outline_a, __LINE__);
+        expect_segments(outline_a, count, square_segments, 6, __LINE__);
+    }
+}
+
+static void test_outline_closed(void)
+{
+    every_outline(false);
+    // The 4,000 leaves of 1,000 edges, only counted.
+    rbttext_face varc = open_data_face("rbttext_varc_edges.ttf");
+    if (!varc)
+        return;
+    uint32_t count = OUTLINE_COUNT_SENTINEL;
+    CHECK(rbttext_face_get_glyph_outline(varc, glyph_of(varc, 0x61), UINT32_MAX, NULL, 0, &count, NULL) ==
+          RBT_RESULT_OK);
+    CHECK(count == 4008000);
+}
+
+static void test_outline_edges(void)
+{
+    every_outline(true);
+}
+
+// ---- A face's subset (card A112) ----------------------------------------------------
+
+// The output's size sentinel, and the byte a buffer is filled with to show
+// it untouched.
+#define SUBSET_SIZE_SENTINEL 0xA5A5A5A5A5A5A5A5ull
+#define SUBSET_MARK 0xA5
+
+// Bytes in tracked memory: a data font, a rewritten font or a subset.
+typedef struct Blob
+{
+    uint8_t *data;
+    uint64_t size;
+} Blob;
+
+static SfntBytes sfnt_of(Blob b)
+{
+    SfntBytes s = {b.data, b.size};
+    return s;
+}
+
+static SfntBytes sfnt_of_bytes(const Bytes *b)
+{
+    SfntBytes s = {b->data, b->size};
+    return s;
+}
+
+static Blob blob_of_data(const char *name)
+{
+    Blob b = {NULL, 0};
+    size_t size = 0;
+    uint8_t *font = read_data(name, &size);
+    CHECK(font != NULL);
+    if (!font)
+        return b;
+    b.data = (uint8_t *)track_memory(size);
+    CHECK(b.data != NULL);
+    if (b.data)
+    {
+        memcpy(b.data, font, size);
+        b.size = size;
+    }
+    free(font);
+    return b;
+}
+
+static void w16(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v >> 8);
+    p[1] = (uint8_t)v;
+}
+
+static void w32(uint8_t *p, uint32_t v)
+{
+    w16(p, v >> 16);
+    w16(p + 2, v);
+}
+
+// One table of a rewrite: [tag]'s bytes replaced by (or added as) [data],
+// or the table removed.
+typedef struct TableEdit
+{
+    const char *tag;
+    const uint8_t *data;
+    uint32_t size;
+    bool remove;
+} TableEdit;
+
+#define REWRITE_MAX_TABLES 64
+
+// [src], a plain sfnt, with each edit made, its directory sorted by tag and
+// its checksums and head's checkSumAdjustment made again, in tracked memory;
+// empty with a failure.
+static Blob rewrite_sfnt(SfntBytes src, const TableEdit *edits, int edit_count)
+{
+    Blob out = {NULL, 0};
+    uint32_t tags[REWRITE_MAX_TABLES];
+    const uint8_t *datas[REWRITE_MAX_TABLES];
+    uint32_t sizes[REWRITE_MAX_TABLES];
+    int n = 0;
+    const uint32_t count = sfnt_table_count(src);
+    for (uint32_t i = 0; i < count; i++)
+    {
+        uint32_t tag, offset, length;
+        CHECK(sfnt_table_at(src, i, &tag, &offset, &length));
+        bool edited = false;
+        for (int e = 0; e < edit_count; e++)
+            edited = edited || sfnt_tag(edits[e].tag) == tag;
+        if (edited)
+            continue;
+        CHECK(n < REWRITE_MAX_TABLES);
+        if (n == REWRITE_MAX_TABLES)
+            return out;
+        tags[n] = tag;
+        datas[n] = src.data + offset;
+        sizes[n++] = length;
+    }
+    for (int e = 0; e < edit_count; e++)
+    {
+        if (edits[e].remove)
+            continue;
+        CHECK(n < REWRITE_MAX_TABLES);
+        if (n == REWRITE_MAX_TABLES)
+            return out;
+        tags[n] = sfnt_tag(edits[e].tag);
+        datas[n] = edits[e].data;
+        sizes[n++] = edits[e].size;
+    }
+    for (int i = 1; i < n; i++)
+    {
+        for (int j = i; j > 0 && tags[j - 1] > tags[j]; j--)
+        {
+            uint32_t t = tags[j - 1];
+            tags[j - 1] = tags[j];
+            tags[j] = t;
+            const uint8_t *d = datas[j - 1];
+            datas[j - 1] = datas[j];
+            datas[j] = d;
+            uint32_t s = sizes[j - 1];
+            sizes[j - 1] = sizes[j];
+            sizes[j] = s;
+        }
+    }
+    uint64_t total = 12 + 16 * (uint64_t)n;
+    for (int i = 0; i < n; i++)
+        total += ((uint64_t)sizes[i] + 3) & ~(uint64_t)3;
+    out.data = (uint8_t *)track_memory((size_t)total);
+    CHECK(out.data != NULL);
+    if (!out.data)
+        return out;
+    out.size = total;
+    memcpy(out.data, src.data, 4); // the sfnt version
+    uint32_t search = 1, selector = 0;
+    while (search * 2 <= (uint32_t)n)
+    {
+        search *= 2;
+        selector++;
+    }
+    w16(out.data + 4, (uint32_t)n);
+    w16(out.data + 6, search * 16);
+    w16(out.data + 8, selector);
+    w16(out.data + 10, (uint32_t)n * 16 - search * 16);
+    uint64_t at = 12 + 16 * (uint64_t)n, head_at = 0;
+    for (int i = 0; i < n; i++)
+    {
+        uint8_t *record = out.data + 12 + 16 * i;
+        memcpy(out.data + at, datas[i], sizes[i]);
+        if (tags[i] == sfnt_tag("head") && sizes[i] >= 12)
+        {
+            head_at = at;
+            w32(out.data + at + 8, 0);
+        }
+        w32(record, tags[i]);
+        w32(record + 4, table_checksum(out.data + at, sizes[i]));
+        w32(record + 8, (uint32_t)at);
+        w32(record + 12, sizes[i]);
+        at += ((uint64_t)sizes[i] + 3) & ~(uint64_t)3;
+    }
+    if (head_at)
+        w32(out.data + head_at + 8, 0xB1B0AFBAu - table_checksum(out.data, (uint32_t)out.size));
+    return out;
+}
+
+// Font A's OS/2 (version 4, 96 bytes) with [version], [fs_type] and
+// [length] (up to 100, past 96 zero), into [out].
+static uint32_t os2_variant(uint8_t out[100], uint32_t version, uint32_t fs_type, uint32_t length)
+{
+    SfntBytes os2;
+    memset(out, 0, 100);
+    CHECK(sfnt_table(sfnt_of_bytes(&font_a), "OS/2", &os2) && os2.size == 96);
+    if (os2.size == 96)
+        memcpy(out, os2.data, 96);
+    w16(out, version);
+    w16(out + 8, fs_type);
+    return length;
+}
+
+// Font A with its OS/2's fsType [fs_type].
+static Blob fs_type_font(uint32_t fs_type)
+{
+    uint8_t os2[100];
+    const TableEdit edit = {"OS/2", os2, os2_variant(os2, 4, fs_type, 96), false};
+    return rewrite_sfnt(sfnt_of_bytes(&font_a), &edit, 1);
+}
+
+// Font A with an OS/2 of [version] cut to [length] bytes, its fsType [fs_type].
+static Blob short_os2_font(uint32_t version, uint32_t length, uint32_t fs_type)
+{
+    uint8_t os2[100];
+    const TableEdit edit = {"OS/2", os2, os2_variant(os2, version, fs_type, length), false};
+    return rewrite_sfnt(sfnt_of_bytes(&font_a), &edit, 1);
+}
+
+// Font A with no OS/2.
+static Blob no_os2_font(void)
+{
+    const TableEdit edit = {"OS/2", NULL, 0, true};
+    return rewrite_sfnt(sfnt_of_bytes(&font_a), &edit, 1);
+}
+
+// Font A's post made version 2.5 (a byte offset a glyph), cut to 12 bytes,
+// or removed.
+typedef enum PostVariant
+{
+    POST_2_5 = 1,
+    POST_12_BYTES,
+    POST_NONE,
+} PostVariant;
+
+static Blob post_font(PostVariant variant)
+{
+    uint8_t post[48];
+    SfntBytes source;
+    CHECK(sfnt_table(sfnt_of_bytes(&font_a), "post", &source) && source.size == 32);
+    memset(post, 0, sizeof(post));
+    if (source.size == 32)
+        memcpy(post, source.data, 32);
+    TableEdit edit = {"post", post, 12, variant == POST_NONE};
+    if (variant == POST_2_5)
+    {
+        // Version 2.5: numGlyphs, then each glyph's offset into the standard
+        // Macintosh order, every glyph its own index.
+        w32(post, 0x00025000);
+        w16(post + 32, font_a_spec.glyph_count);
+        edit.size = 34 + font_a_spec.glyph_count;
+    }
+    return rewrite_sfnt(sfnt_of_bytes(&font_a), &edit, 1);
+}
+
+// Font A's glyphs 0 and 1 its .notdef and 'a' (the square), then [levels]
+// composites, each of the one before (glyph 2 of the square): the last,
+// glyph levels + 1, nests [levels] levels deep, its leaf at level [levels].
+// No GSUB or kern (they name font A's ids).
+#define DEEP_MAX_LEVELS 65
+#define A_GLYPHS_MAX 16
+static Blob deep_font(uint32_t levels)
+{
+    const uint32_t count = levels + 2;
+    static uint8_t glyf[1024 + 16 * (DEEP_MAX_LEVELS + 2)];
+    static uint8_t loca[4 * (DEEP_MAX_LEVELS + 3)];
+    static uint8_t hmtx[4 * (DEEP_MAX_LEVELS + 2)];
+    uint8_t maxp[32], hhea[36];
+    Blob none = {NULL, 0};
+    CHECK(levels <= DEEP_MAX_LEVELS);
+    if (levels > DEEP_MAX_LEVELS)
+        return none;
+    const SfntBytes a = sfnt_of_bytes(&font_a);
+    SfntBytes notdef, square, maxp_a, hhea_a;
+    CHECK(sfnt_glyph(a, A_NOTDEF, &notdef) && sfnt_glyph(a, A_LOWER_A, &square));
+    CHECK(sfnt_table(a, "maxp", &maxp_a) && maxp_a.size == 32 && sfnt_table(a, "hhea", &hhea_a) && hhea_a.size == 36);
+    if (notdef.size + square.size > 1024 || maxp_a.size != 32 || hhea_a.size != 36)
+        return none;
+    uint32_t at = 0;
+    w32(loca, 0);
+    memcpy(glyf, notdef.data, notdef.size);
+    at += (uint32_t)notdef.size;
+    w32(loca + 4, at);
+    memcpy(glyf + at, square.data, square.size);
+    at += (uint32_t)square.size;
+    for (uint32_t g = 2; g < count; g++)
+    {
+        w32(loca + 4 * g, at);
+        uint8_t *c = glyf + at;
+        w16(c, 0xFFFF); // a composite
+        w16(c + 2, 64);
+        w16(c + 4, 0);
+        w16(c + 6, 448);
+        w16(c + 8, 384);
+        w16(c + 10, 0x0002); // ARGS_ARE_XY_VALUES, byte arguments, the last record
+        w16(c + 12, g - 1);
+        c[14] = 0;
+        c[15] = 0;
+        at += 16;
+    }
+    w32(loca + 4 * count, at);
+    for (uint32_t g = 0; g < count; g++)
+    {
+        w16(hmtx + 4 * g, 512);
+        w16(hmtx + 4 * g + 2, 64);
+    }
+    memcpy(maxp, maxp_a.data, 32);
+    w16(maxp + 4, count);
+    memcpy(hhea, hhea_a.data, 36);
+    w16(hhea + 34, count);
+    const TableEdit edits[7] = {
+        {"glyf", glyf, at, false},          {"loca", loca, 4 * (count + 1), false}, {"hmtx", hmtx, 4 * count, false},
+        {"maxp", maxp, 32, false},          {"hhea", hhea, 36, false},              {"GSUB", NULL, 0, true},
+        {"kern", NULL, 0, true},
+    };
+    return rewrite_sfnt(a, edits, 7);
+}
+
+// Font A with 'a' a square whose flags are [lead] single ones, then one
+// repeated [repeat] times: past the last point where lead + 1 + repeat is
+// over 4. Every delta is in 16 bits. No GSUB or kern, as above.
+static Blob flag_repeat_font(uint32_t lead, uint32_t repeat)
+{
+    static const int16_t deltas[8] = {64, 384, 0, -384, 0, 0, 384, 0}; // x, then y
+    static uint8_t glyf[2048];
+    uint8_t square[40], loca[4 * (A_GLYPHS_MAX + 1)];
+    Blob none = {NULL, 0};
+    w16(square, 1); // one contour
+    w16(square + 2, 64);
+    w16(square + 4, 0);
+    w16(square + 6, 448);
+    w16(square + 8, 384);
+    w16(square + 10, 3); // its last point
+    w16(square + 12, 0); // no instructions
+    uint32_t n = 14;
+    CHECK(lead < 4 && repeat < 256);
+    if (lead >= 4 || repeat >= 256)
+        return none;
+    for (uint32_t i = 0; i < lead; i++)
+        square[n++] = 0x01; // on the curve
+    square[n++] = 0x01 | 0x08;
+    square[n++] = (uint8_t)repeat;
+    for (int i = 0; i < 8; i++, n += 2)
+        w16(square + n, (uint16_t)deltas[i]);
+    while (n % 4)
+        square[n++] = 0;
+
+    const SfntBytes a = sfnt_of_bytes(&font_a);
+    const uint32_t count = sfnt_glyph_count(a);
+    CHECK(count <= A_GLYPHS_MAX);
+    if (count > A_GLYPHS_MAX)
+        return none;
+    uint32_t at = 0;
+    for (uint32_t g = 0; g < count; g++)
+    {
+        SfntBytes glyph;
+        CHECK(sfnt_glyph(a, g, &glyph));
+        if (g == A_LOWER_A)
+        {
+            glyph.data = square;
+            glyph.size = n;
+        }
+        w32(loca + 4 * g, at);
+        CHECK(at + glyph.size <= sizeof(glyf));
+        if (at + glyph.size > sizeof(glyf))
+            return none;
+        if (glyph.size)
+            memcpy(glyf + at, glyph.data, glyph.size);
+        at += (uint32_t)glyph.size;
+    }
+    w32(loca + 4 * count, at);
+    const TableEdit edits[4] = {
+        {"glyf", glyf, at, false},
+        {"loca", loca, 4 * (count + 1), false},
+        {"GSUB", NULL, 0, true},
+        {"kern", NULL, 0, true},
+    };
+    return rewrite_sfnt(a, edits, 4);
+}
+
+// [font] with its OS/2's fsType set to [fs_type]; [font] must have an OS/2.
+static Blob with_fs_type(Blob font, uint32_t fs_type)
+{
+    static uint8_t os2[128];
+    SfntBytes t;
+    Blob none = {NULL, 0};
+    CHECK(sfnt_table(sfnt_of(font), "OS/2", &t) && t.size >= 10 && t.size <= sizeof(os2));
+    if (t.size < 10 || t.size > sizeof(os2))
+        return none;
+    memcpy(os2, t.data, t.size);
+    w16(os2 + 8, fs_type);
+    const TableEdit edit = {"OS/2", os2, (uint32_t)t.size, false};
+    return rewrite_sfnt(sfnt_of(font), &edit, 1);
+}
+
+static rbttext_face open_blob_face(Blob b, uint32_t index)
+{
+    if (!b.data)
+        return NULL;
+    RBTTEXT_FACE_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.base.type = RBT_STRUCT_TYPE_TEXT_FACE_DESC;
+    desc.data = b.data;
+    desc.data_size = b.size;
+    desc.collection_index = index;
+    desc.copy_data = true;
+    loose_caps(&desc);
+    rbttext_face face = NULL;
+    RBTTEXT_ERROR error;
+    RBT_RESULT result = rbttext_face_create(&desc, &face, &error);
+    CHECK(result == RBT_RESULT_OK);
+    if (result != RBT_RESULT_OK)
+        printf("  %s\n", error.message);
+    track_face(face);
+    return face;
+}
+
+static bool all_marked(const uint8_t *bytes, size_t size)
+{
+    for (size_t i = 0; i < size; i++)
+    {
+        if (bytes[i] != SUBSET_MARK)
+            return false;
+    }
+    return true;
+}
+
+// One call that must be refused as [expected], out_size left at
+// [expected_size], a marked buffer of [capacity] bytes (at most 64 KiB)
+// untouched and the message holding [needle]. False when pending.
+static bool expect_subset_refused(rbttext_face face, const uint32_t *glyphs, uint32_t count, uint64_t max_size,
+                                  uint64_t capacity, RBT_RESULT expected, uint64_t expected_size, const char *needle,
+                                  int line)
+{
+    static uint8_t buffer[65536];
+    memset(buffer, SUBSET_MARK, sizeof(buffer));
+    uint64_t size = SUBSET_SIZE_SENTINEL;
+    RBTTEXT_ERROR error;
+    error.message[0] = '\0';
+    const RBT_RESULT result = rbttext_face_write_subset(face, glyphs, count, max_size, capacity ? buffer : NULL,
+                                                        capacity, &size, &error);
+    if (!built(result, line))
+        return false;
+    if (result != expected || size != expected_size || !all_marked(buffer, sizeof(buffer)) ||
+        strstr(error.message, needle) == NULL)
+    {
+        printf("FAIL %s (%s:%d): expected %d, size %llu, \"%s\"; got %d, size %llu, \"%s\"%s\n", current_test,
+               __FILE__, line, (int)expected, (unsigned long long)expected_size, needle, (int)result,
+               (unsigned long long)size, error.message, all_marked(buffer, sizeof(buffer)) ? "" : ", the buffer written");
+        failures++;
+    }
+    return true;
+}
+
+// The subset of [glyphs], its size asked first, then written into a buffer
+// of exactly that size, in tracked memory; empty when pending or failed.
+static Blob take_subset(rbttext_face face, const uint32_t *glyphs, uint32_t count, int line)
+{
+    Blob out = {NULL, 0};
+    uint64_t size = SUBSET_SIZE_SENTINEL, written = SUBSET_SIZE_SENTINEL;
+    RBTTEXT_ERROR error;
+    error.message[0] = '\0';
+    RBT_RESULT result = rbttext_face_write_subset(face, glyphs, count, UINT64_MAX, NULL, 0, &size, &error);
+    if (!built(result, line))
+        return out;
+    if (result != RBT_RESULT_OK || size == 0 || size > (1u << 30))
+    {
+        printf("FAIL %s (%s:%d): the subset's size: result %d, size %llu, \"%s\"\n", current_test, __FILE__, line,
+               (int)result, (unsigned long long)size, error.message);
+        failures++;
+        return out;
+    }
+    uint8_t *data = (uint8_t *)track_memory((size_t)size + 16);
+    CHECK(data != NULL);
+    if (!data)
+        return out;
+    memset(data, SUBSET_MARK, (size_t)size + 16);
+    result = rbttext_face_write_subset(face, glyphs, count, UINT64_MAX, data, size, &written, &error);
+    if (result != RBT_RESULT_OK || written != size || error.message[0] != '\0' || !all_marked(data + size, 16))
+    {
+        printf("FAIL %s (%s:%d): the subset: result %d, size %llu then %llu, \"%s\"\n", current_test, __FILE__, line,
+               (int)result, (unsigned long long)size, (unsigned long long)written, error.message);
+        failures++;
+        return out;
+    }
+    out.data = data;
+    out.size = size;
+    return out;
+}
+
+static bool same_blob(Blob a, Blob b)
+{
+    return a.data && b.data && a.size == b.size && memcmp(a.data, b.data, (size_t)a.size) == 0;
+}
+
+// The directory's tags are exactly [tags], in order.
+static void expect_tables(Blob font, const char *const *tags, uint32_t count, int line)
+{
+    const SfntBytes s = sfnt_of(font);
+    bool same = sfnt_table_count(s) == count;
+    for (uint32_t i = 0; same && i < count; i++)
+    {
+        uint32_t tag, offset, length;
+        same = sfnt_table_at(s, i, &tag, &offset, &length) && tag == sfnt_tag(tags[i]);
+    }
+    if (!same)
+    {
+        printf("FAIL %s (%s:%d): the subset's tables:", current_test, __FILE__, line);
+        for (uint32_t i = 0; i < sfnt_table_count(s); i++)
+        {
+            uint32_t tag = 0, offset, length;
+            sfnt_table_at(s, i, &tag, &offset, &length);
+            printf(" %c%c%c%c", (char)(tag >> 24), (char)(tag >> 16), (char)(tag >> 8), (char)tag);
+        }
+        printf("\n");
+        failures++;
+    }
+}
+
+static const char *const glyf_tables[8] = {"OS/2", "glyf", "head", "hhea", "hmtx", "loca", "maxp", "post"};
+static const char *const cff_tables[7] = {"CFF ", "OS/2", "head", "hhea", "hmtx", "maxp", "post"};
+
+// The output's post: 32 bytes, version 3, the source's bytes 4 to 15, the
+// memory fields 0.
+static void expect_post(Blob out, SfntBytes source, int line)
+{
+    SfntBytes post, from;
+    const bool has = sfnt_table(sfnt_of(out), "post", &post);
+    CHECK(sfnt_table(source, "post", &from) && from.size >= 16);
+    static const uint8_t zero[16] = {0};
+    static const uint8_t version3[4] = {0, 3, 0, 0};
+    if (!has || post.size != 32 || memcmp(post.data, version3, 4) != 0 || from.size < 16 ||
+        memcmp(post.data + 4, from.data + 4, 12) != 0 || memcmp(post.data + 16, zero, 16) != 0)
+    {
+        printf("FAIL %s (%s:%d): the subset's post (%s, %llu bytes)\n", current_test, __FILE__, line,
+               has ? "present" : "missing", (unsigned long long)post.size);
+        failures++;
+    }
+}
+
+// The output reopened, with each of [kept] drawn as the source draws it
+// and every other id below the count empty with advance 0 (glyf: no bytes).
+static rbttext_face expect_same_glyphs(rbttext_face source, Blob out, const uint32_t *kept, uint32_t kept_count,
+                                       int line)
+{
+    rbttext_face face = open_blob_face(out, 0);
+    if (!face)
+        return NULL;
+    uint32_t highest = 0;
+    for (uint32_t i = 0; i < kept_count; i++)
+        highest = kept[i] > highest ? kept[i] : highest;
+    const uint32_t count = glyph_count_of(face);
+    CHECK(count == highest + 1);
+    CHECK(sfnt_glyph_count(sfnt_of(out)) == count);
+    for (uint32_t i = 0; i < kept_count; i++)
+    {
+        const uint32_t from = take_outline(source, kept[i], outline_a, line);
+        const uint32_t to = take_outline(face, kept[i], outline_b, line);
+        expect_segments(outline_b, to, outline_a, from, line);
+    }
+    SfntBytes glyf;
+    const bool is_glyf = sfnt_table(sfnt_of(out), "glyf", &glyf);
+    for (uint32_t g = 1; g < count; g++)
+    {
+        bool is_kept = false;
+        for (uint32_t i = 0; i < kept_count; i++)
+            is_kept = is_kept || kept[i] == g;
+        if (is_kept)
+            continue;
+        uint32_t advance = 1;
+        CHECK(sfnt_advance(sfnt_of(out), g, &advance) && advance == 0);
+        expect_empty_outline(face, g, line);
+        if (is_glyf)
+        {
+            SfntBytes bytes;
+            CHECK(sfnt_glyph(sfnt_of(out), g, &bytes) && bytes.size == 0);
+        }
+    }
+    return face;
+}
+
+// No glyph of the output's glyf has instructions or names an id at or past
+// the glyph count, maxp's hint fields are 0.
+static void expect_no_hinting(Blob out, int line)
+{
+    const SfntBytes s = sfnt_of(out);
+    const uint32_t count = sfnt_glyph_count(s);
+    bool ok = sfnt_maxp_hint_sum(s) == 0;
+    for (uint32_t g = 0; ok && g < count; g++)
+    {
+        SfntBytes bytes;
+        SfntGlyphInfo info;
+        ok = sfnt_glyph(s, g, &bytes) && sfnt_glyph_info(bytes, &info) && info.instruction_length == 0 &&
+             !info.any_instructions_flag;
+        for (uint32_t c = 0; ok && c < info.component_count && c < 64; c++)
+            ok = info.components[c] < count;
+        if (ok && info.contours < 0) // padding to 4 at most
+            ok = bytes.size >= info.records_end && bytes.size - info.records_end < 4;
+    }
+    if (!ok)
+    {
+        printf("FAIL %s (%s:%d): the subset keeps hinting, a byte past a composite's records or an id past its count\n",
+               current_test, __FILE__, line);
+        failures++;
+    }
+}
+
+static void test_subset_arguments(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    RBTTEXT_STROKE_FACE_DESC sd = stroke_desc();
+    rbttext_face stroke = NULL;
+    CHECK(rbttext_face_create_stroke(&sd, &stroke, NULL) == RBT_RESULT_OK);
+    track_face(stroke);
+    if (!a || !stroke)
+        return;
+    const RBT_RESULT invalid = RBT_RESULT_INVALID_ARGUMENT;
+    const uint32_t glyphs[2] = {A_LOWER_A, A_UPPER_A};
+    if (!expect_subset_refused(NULL, glyphs, 2, UINT64_MAX, 16, invalid, 0, "face is null", __LINE__))
+        return;
+    expect_subset_refused(stroke, glyphs, 2, UINT64_MAX, 16, invalid, 0, "stroke face", __LINE__);
+    expect_subset_refused(a, NULL, 2, UINT64_MAX, 16, invalid, 0, "glyphs is null", __LINE__);
+    expect_subset_refused(a, glyphs, 0, UINT64_MAX, 16, invalid, 0, "count is 0", __LINE__);
+    expect_subset_refused(a, glyphs, 2, 0, 16, invalid, 0, "max_size is 0", __LINE__);
+    // In parameter order.
+    expect_subset_refused(stroke, NULL, 0, 0, 16, invalid, 0, "stroke face", __LINE__);
+    expect_subset_refused(a, NULL, 0, 0, 16, invalid, 0, "glyphs is null", __LINE__);
+    expect_subset_refused(a, glyphs, 0, 0, 16, invalid, 0, "count is 0", __LINE__);
+    RBTTEXT_ERROR error;
+    uint64_t size = SUBSET_SIZE_SENTINEL;
+    CHECK(rbttext_face_write_subset(a, glyphs, 2, UINT64_MAX, NULL, 16, &size, &error) == invalid);
+    CHECK(size == 0);
+    CHECK(strstr(error.message, "buffer is null") != NULL);
+    uint8_t marked[16];
+    memset(marked, SUBSET_MARK, sizeof(marked));
+    CHECK(rbttext_face_write_subset(a, glyphs, 2, UINT64_MAX, marked, sizeof(marked), NULL, &error) == invalid);
+    CHECK(strstr(error.message, "out_size is null") != NULL);
+    CHECK(rbttext_face_write_subset(a, glyphs, 2, 0, marked, sizeof(marked), NULL, &error) == invalid);
+    CHECK(strstr(error.message, "max_size is 0") != NULL);
+    CHECK(all_marked(marked, sizeof(marked)));
+    // With no error to fill.
+    CHECK(rbttext_face_write_subset(a, glyphs, 0, UINT64_MAX, marked, sizeof(marked), &size, NULL) == invalid);
+    // An id at the count, and past it, the first one named.
+    const uint32_t past[3] = {A_LOWER_A, 9, UINT32_MAX};
+    expect_subset_refused(a, past, 3, UINT64_MAX, 16, RBT_RESULT_NOT_FOUND, 0, "glyph 9 (glyphs[1]) is past", __LINE__);
+    expect_subset_refused(a, past + 2, 1, UINT64_MAX, 16, RBT_RESULT_NOT_FOUND, 0, "glyph 4294967295", __LINE__);
+}
+
+// The stages' order: each pair of faults gives the earlier one's result.
+static void test_subset_order(void)
+{
+    Blob varc = blob_of_data("rbttext_varc_edges.ttf");
+    rbttext_face varc_face = open_blob_face(varc, 0);
+    rbttext_face varc_forbidden = open_blob_face(with_fs_type(varc, 2), 0);
+    rbttext_face short_forbidden = open_blob_face(short_os2_font(0, 68, 2), 0);
+    rbttext_face deep = open_blob_face(deep_font(65), 0);
+    rbttext_face deep_forbidden = open_blob_face(with_fs_type(deep_font(65), 2), 0);
+    rbttext_face a = open_face(&font_a, 0);
+    if (!varc_face || !varc_forbidden || !short_forbidden || !deep || !deep_forbidden || !a)
+        return;
+    const uint32_t past = glyph_count_of(varc_face);
+    if (!expect_subset_refused(varc_face, &past, 1, UINT64_MAX, 16, RBT_RESULT_NOT_FOUND, 0, "is past", __LINE__))
+        return;
+    const uint32_t one = 1;
+    expect_subset_refused(varc_forbidden, &one, 1, UINT64_MAX, 16, RBT_RESULT_UNSUPPORTED, 0, "VARC", __LINE__);
+    expect_subset_refused(short_forbidden, &one, 1, UINT64_MAX, 16, RBT_RESULT_TEXT_NOT_A_FONT, 0, "OS/2", __LINE__);
+    const uint32_t top = 66;
+    expect_subset_refused(deep_forbidden, &top, 1, UINT64_MAX, 16, RBT_RESULT_TEXT_EMBEDDING_FORBIDDEN, 0, "fsType",
+                          __LINE__);
+    expect_subset_refused(deep, &top, 1, 1, 16, RBT_RESULT_TEXT_NOT_A_FONT, 0, "64 levels", __LINE__);
+    // max_size before capacity.
+    const uint32_t glyphs[2] = {A_LOWER_A, A_UPPER_A};
+    Blob out = take_subset(a, glyphs, 2, __LINE__);
+    if (out.data)
+        expect_subset_refused(a, glyphs, 2, out.size - 1, out.size - 1, RBT_RESULT_LIMIT, UINT64_MAX, "max_size",
+                              __LINE__);
+}
+
+// A static TrueType face: what is kept, what is dropped, the same bytes
+// for repeats and any order.
+static void test_subset_glyf(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    if (!a)
+        return;
+    const uint32_t glyphs[2] = {A_UPPER_A, A_LOWER_A};
+    Blob out = take_subset(a, glyphs, 2, __LINE__);
+    if (!out.data)
+        return;
+    expect_tables(out, glyf_tables, 8, __LINE__);
+    expect_post(out, sfnt_of_bytes(&font_a), __LINE__);
+    expect_no_hinting(out, __LINE__);
+    CHECK(expect_same_glyphs(a, out, glyphs, 2, __LINE__) != NULL);
+    // .notdef empty when 0 isn't named, kept when it is.
+    SfntBytes notdef;
+    CHECK(sfnt_glyph(sfnt_of(out), 0, &notdef) && notdef.size == 0);
+    const uint32_t with_notdef[3] = {A_UPPER_A, A_LOWER_A, A_NOTDEF};
+    Blob kept = take_subset(a, with_notdef, 3, __LINE__);
+    CHECK(sfnt_glyph(sfnt_of(kept), 0, &notdef) && notdef.size > 0);
+    CHECK(expect_same_glyphs(a, kept, with_notdef, 3, __LINE__) != NULL);
+    // OS/2: its version's length, the source's fsType, the kept glyphs'
+    // characters ('A' and 'a': Basic Latin, bit 0).
+    const SfntOs2 os2 = sfnt_os2(sfnt_of(out));
+    CHECK(os2.present && os2.version == 4 && os2.length == 96 && os2.fs_type == 0);
+    CHECK(os2.first_char == 0x41 && os2.last_char == 0x61);
+    CHECK(os2.unicode_range[0] == 1 && os2.unicode_range[1] == 0 && os2.unicode_range[2] == 0 &&
+          os2.unicode_range[3] == 0);
+    // Repeats and order.
+    const uint32_t again[5] = {A_LOWER_A, A_UPPER_A, A_LOWER_A, A_UPPER_A, A_LOWER_A};
+    CHECK(same_blob(take_subset(a, again, 5, __LINE__), out));
+    // Nothing of the dropped tables: the GSUB, the kern pair, the names.
+    static const uint8_t liga[4] = {'l', 'i', 'g', 'a'};
+    CHECK(!sfnt_contains(sfnt_of(out), liga, 4));
+}
+
+// Every fsType: forbidden, allowed and no OS/2 at all.
+static void test_subset_fs_type(void)
+{
+    static const uint32_t forbidden[7] = {0x0002, 0x0102, 0x0104, 0x010C, 0x0200, 0x0208, 0x0100};
+    static const uint32_t allowed[7] = {0, 0x0004, 0x0008, 0x0006, 0x000E, 0x00F1, 0xFC00};
+    const uint32_t glyphs[1] = {A_LOWER_A};
+    for (int i = 0; i < 7; i++)
+    {
+        rbttext_face face = open_blob_face(fs_type_font(forbidden[i]), 0);
+        if (face && !expect_subset_refused(face, glyphs, 1, UINT64_MAX, 16, RBT_RESULT_TEXT_EMBEDDING_FORBIDDEN, 0,
+                                           "fsType", __LINE__))
+            return;
+    }
+    for (int i = 0; i < 7; i++)
+    {
+        rbttext_face face = open_blob_face(fs_type_font(allowed[i]), 0);
+        if (!face)
+            continue;
+        Blob out = take_subset(face, glyphs, 1, __LINE__);
+        if (!out.data)
+            return;
+        const SfntOs2 os2 = sfnt_os2(sfnt_of(out));
+        CHECK(os2.present && os2.fs_type == allowed[i]);
+    }
+    rbttext_face none = open_blob_face(no_os2_font(), 0);
+    if (!none)
+        return;
+    Blob out = take_subset(none, glyphs, 1, __LINE__);
+    if (!out.data)
+        return;
+    static const char *const no_os2_tables[7] = {"glyf", "head", "hhea", "hmtx", "loca", "maxp", "post"};
+    expect_tables(out, no_os2_tables, 7, __LINE__);
+}
+
+// An OS/2 shorter than its version's length.
+static void test_subset_short_os2(void)
+{
+    static const struct
+    {
+        uint32_t version, length;
+    } cut[4] = {{0, 68}, {1, 78}, {2, 95}, {5, 99}};
+    const uint32_t glyphs[1] = {A_LOWER_A};
+    for (int i = 0; i < 4; i++)
+    {
+        rbttext_face face = open_blob_face(short_os2_font(cut[i].version, cut[i].length, 0), 0);
+        if (face && !expect_subset_refused(face, glyphs, 1, UINT64_MAX, 16, RBT_RESULT_TEXT_NOT_A_FONT, 0, "OS/2",
+                                           __LINE__))
+            return;
+    }
+}
+
+// post 2.5 written as version 3; one of 12 bytes, or none, gives none.
+static void test_subset_post(void)
+{
+    const uint32_t glyphs[1] = {A_LOWER_A};
+    Blob v25 = post_font(POST_2_5);
+    rbttext_face face = open_blob_face(v25, 0);
+    if (!face)
+        return;
+    Blob out = take_subset(face, glyphs, 1, __LINE__);
+    if (!out.data)
+        return;
+    expect_post(out, sfnt_of(v25), __LINE__);
+    static const char *const no_post[7] = {"OS/2", "glyf", "head", "hhea", "hmtx", "loca", "maxp"};
+    for (PostVariant v = POST_12_BYTES; v <= POST_NONE; v = (PostVariant)(v + 1))
+    {
+        rbttext_face cut = open_blob_face(post_font(v), 0);
+        if (!cut)
+            continue;
+        Blob o = take_subset(cut, glyphs, 1, __LINE__);
+        if (o.data)
+            expect_tables(o, no_post, 7, __LINE__);
+    }
+}
+
+// The glyf font: composites' trailing bytes and instructions, wide2, glyph
+// 0 as a component, a component past the count, every dropped table.
+#define G_A 1
+#define G_B 2
+#define G_C 3
+#define G_W 4
+#define G_Z 5
+#define G_X 6
+static void test_subset_composites(void)
+{
+    Blob font = blob_of_data("rbttext_subset_glyf.ttf");
+    rbttext_face face = open_blob_face(font, 0);
+    if (!face)
+        return;
+    static const uint8_t marker[17] = {'R', 'b', 't', 'T', 'r', 'a', 'i', 'l', 'i',
+                                       'n', 'g', 'M', 'a', 'r', 'k', 'e', 'r'};
+    CHECK(sfnt_contains(sfnt_of(font), marker, sizeof(marker)));
+    const uint32_t bc[2] = {G_B, G_C};
+    Blob out = take_subset(face, bc, 2, __LINE__);
+    if (!out.data)
+        return;
+    expect_tables(out, glyf_tables, 8, __LINE__);
+    expect_no_hinting(out, __LINE__);
+    CHECK(!sfnt_contains(sfnt_of(out), marker, sizeof(marker)));
+    const uint32_t bca[3] = {G_A, G_B, G_C};
+    CHECK(expect_same_glyphs(face, out, bca, 3, __LINE__) != NULL);
+    // wide2 named alone: its 100 composites and their 2 leaves kept, no id
+    // past the count.
+    const uint32_t w[1] = {G_W};
+    Blob wide = take_subset(face, w, 1, __LINE__);
+    if (wide.data)
+    {
+        expect_no_hinting(wide, __LINE__);
+        CHECK(sfnt_glyph_count(sfnt_of(wide)) == glyph_count_of(face));
+        rbttext_face reopened = open_blob_face(wide, 0);
+        if (reopened)
+        {
+            const uint32_t from = take_outline(face, G_W, outline_a, __LINE__);
+            const uint32_t to = take_outline(reopened, G_W, outline_b, __LINE__);
+            expect_segments(outline_b, to, outline_a, from, __LINE__);
+            CHECK(from == 200 * 6);
+        }
+    }
+    // Glyph 0 as a component: drawn whole.
+    const uint32_t z[1] = {G_Z};
+    Blob zero = take_subset(face, z, 1, __LINE__);
+    if (zero.data)
+    {
+        SfntBytes notdef;
+        CHECK(sfnt_glyph(sfnt_of(zero), 0, &notdef) && notdef.size > 0);
+        rbttext_face reopened = open_blob_face(zero, 0);
+        if (reopened)
+        {
+            const uint32_t from = take_outline(face, G_Z, outline_a, __LINE__);
+            const uint32_t to = take_outline(reopened, G_Z, outline_b, __LINE__);
+            expect_segments(outline_b, to, outline_a, from, __LINE__);
+            CHECK(from == 12);
+        }
+    }
+    // A component past the count.
+    const uint32_t x[2] = {G_A, G_X};
+    expect_subset_refused(face, x, 2, UINT64_MAX, 16, RBT_RESULT_TEXT_NOT_A_FONT, 0, "past", __LINE__);
+    // Nothing of the dropped tables.
+    static const uint8_t unknown[21] = {'R', 'b', 't', 'U', 'n', 'k', 'n', 'o', 'w', 'n', 'T',
+                                        'a', 'b', 'l', 'e', 'M', 'a', 'r', 'k', 'e', 'r'};
+    CHECK(sfnt_contains(sfnt_of(font), unknown, sizeof(unknown)));
+    CHECK(!sfnt_contains(sfnt_of(out), unknown, sizeof(unknown)));
+}
+
+// A simple glyph's last flag repeated to its last point, one past it, and
+// far past it: a glyph HarfBuzz draws alike each time, cutting the repeat at
+// the last point, and the subset keeps it whole.
+static void test_subset_flag_repeat(void)
+{
+    static const struct
+    {
+        uint32_t lead, repeat;
+    } runs[3] = {{0, 3}, {1, 3}, {0, 255}};
+    const uint32_t glyphs[1] = {A_LOWER_A};
+    for (int i = 0; i < 3; i++)
+    {
+        rbttext_face face = open_blob_face(flag_repeat_font(runs[i].lead, runs[i].repeat), 0);
+        if (!face)
+            continue;
+        CHECK(take_outline(face, A_LOWER_A, outline_a, __LINE__) == 6);
+        Blob out = take_subset(face, glyphs, 1, __LINE__);
+        if (!out.data)
+            return;
+        CHECK(expect_same_glyphs(face, out, glyphs, 1, __LINE__) != NULL);
+    }
+}
+
+// 64 levels deep: kept; 65: refused.
+static void test_subset_deep(void)
+{
+    rbttext_face deep = open_blob_face(deep_font(64), 0);
+    rbttext_face deeper = open_blob_face(deep_font(65), 0);
+    if (!deep || !deeper)
+        return;
+    const uint32_t top = 65, top_deeper = 66;
+    if (!expect_subset_refused(deeper, &top_deeper, 1, UINT64_MAX, 16, RBT_RESULT_TEXT_NOT_A_FONT, 0, "64 levels",
+                               __LINE__))
+        return;
+    Blob out = take_subset(deep, &top, 1, __LINE__);
+    if (!out.data)
+        return;
+    expect_no_hinting(out, __LINE__);
+    CHECK(sfnt_glyph_count(sfnt_of(out)) == 66);
+    rbttext_face reopened = open_blob_face(out, 0);
+    if (!reopened)
+        return;
+    const uint32_t from = take_outline(deep, top, outline_a, __LINE__);
+    const uint32_t to = take_outline(reopened, top, outline_b, __LINE__);
+    expect_segments(outline_b, to, outline_a, from, __LINE__);
+    CHECK(from == 6);
+}
+
+// Each kept CFF glyph's width, and .notdef's, the source's (a gap's
+// charstring is endchar alone: its width is its Font DICT's default).
+static void expect_cff_widths(Blob source, Blob out, const uint32_t *kept, uint32_t kept_count, int line)
+{
+    CffFont from, to;
+    const bool read = cff_font(sfnt_of(source), &from) && cff_font(sfnt_of(out), &to);
+    bool same = read;
+    for (uint32_t i = 0; same && i <= kept_count; i++)
+    {
+        const uint32_t g = i < kept_count ? kept[i] : 0;
+        double a = -1, b = -2;
+        same = cff_width(&from, g, &a) && cff_width(&to, g, &b) && a == b;
+        if (!same)
+            printf("  glyph %u's CFF width: %g in the source, %g in the subset\n", g, a, b);
+    }
+    if (!same)
+    {
+        printf("FAIL %s (%s:%d): the subset's CFF widths%s\n", current_test, __FILE__, line,
+               read ? "" : " (a CFF table not read)");
+        failures++;
+    }
+}
+
+// A CFF subset is never past the estimate it is refused by: at a max_size
+// one byte under its output it is refused by the estimate, before HarfBuzz
+// runs, never by the output's own check (whose message is another).
+static void expect_estimate_holds(rbttext_face face, const uint32_t *glyphs, uint32_t count, int line)
+{
+    uint64_t size = 0;
+    if (!built(rbttext_face_write_subset(face, glyphs, count, UINT64_MAX, NULL, 0, &size, NULL), line) || size == 0)
+        return;
+    expect_subset_refused(face, glyphs, count, size - 1, 16, RBT_RESULT_LIMIT, UINT64_MAX, "bound", line);
+}
+
+// Operands a drawn float rounds away, operands no segment uses, and a seac's
+// base and accent above the highest id named, each counted by the estimate.
+static void test_subset_bound(void)
+{
+    static const char *const fonts[4] = {"rbttext_subset_cff.otf", "rbttext_subset_cid.otf",
+                                         "rbttext_subset_cff_ops.otf", "rbttext_subset_cff_bombs.otf"};
+    for (int i = 0; i < 4; i++)
+    {
+        rbttext_face face = open_data_face(fonts[i]);
+        const uint32_t one[1] = {1};
+        if (face)
+            expect_estimate_holds(face, one, 1, __LINE__);
+    }
+    rbttext_face face = open_data_face("rbttext_subset_cff_bound.otf");
+    if (!face)
+        return;
+    const uint32_t far_away[1] = {1};
+    expect_estimate_holds(face, far_away, 1, __LINE__);
+    const uint32_t left_over[1] = {2};
+    expect_estimate_holds(face, left_over, 1, __LINE__);
+    const uint32_t marked[1] = {3};
+    expect_estimate_holds(face, marked, 1, __LINE__);
+    Blob out = take_subset(face, marked, 1, __LINE__);
+    if (out.data)
+        CHECK(sfnt_glyph_count(sfnt_of(out)) == 1506);
+}
+
+// A name-keyed CFF: outlines, widths, seac's closure, a gap's name kept,
+// no subroutines.
+#define F_A 1
+#define F_E 2
+#define F_EACUTE 4
+#define F_GAP 8
+#define F_CJK 9
+static void test_subset_cff(void)
+{
+    Blob font = blob_of_data("rbttext_subset_cff.otf");
+    rbttext_face face = open_blob_face(font, 0);
+    if (!face)
+        return;
+    const uint32_t all[9] = {1, 2, 3, 4, 5, 6, 7, 8, 9};
+    Blob out = take_subset(face, all, 9, __LINE__);
+    if (!out.data)
+        return;
+    expect_tables(out, cff_tables, 7, __LINE__);
+    expect_post(out, sfnt_of(font), __LINE__);
+    CHECK(expect_same_glyphs(face, out, all, 9, __LINE__) != NULL);
+    expect_cff_widths(font, out, all, 9, __LINE__);
+    // A CFF .notdef keeps its outline unnamed.
+    rbttext_face reopened = open_blob_face(out, 0);
+    if (reopened)
+        CHECK(take_outline(reopened, 0, outline_a, __LINE__) == 6);
+    // seac: eacute alone keeps e and acute.
+    const uint32_t eacute[1] = {F_EACUTE};
+    Blob accented = take_subset(face, eacute, 1, __LINE__);
+    if (accented.data)
+    {
+        rbttext_face r = open_blob_face(accented, 0);
+        if (r)
+        {
+            const uint32_t from = take_outline(face, F_EACUTE, outline_a, __LINE__);
+            const uint32_t to = take_outline(r, F_EACUTE, outline_b, __LINE__);
+            expect_segments(outline_b, to, outline_a, from, __LINE__);
+        }
+    }
+    // A gap keeps its charset name (the record's Q2).
+    const uint32_t gap[2] = {F_A, F_CJK};
+    Blob gapped = take_subset(face, gap, 2, __LINE__);
+    static const uint8_t gap_name[16] = {'R', 'b', 't', 'G', 'a', 'p', 'N', 'a', 'm', 'e', 'M', 'a', 'r', 'k', 'e', 'r'};
+    if (gapped.data)
+    {
+        CHECK(sfnt_contains(sfnt_of(gapped), gap_name, sizeof(gap_name)));
+        CHECK(expect_same_glyphs(face, gapped, gap, 2, __LINE__) != NULL);
+        // OS/2's ranges: Basic Latin (bit 0) and CJK Unified Ideographs (bit 59).
+        const SfntOs2 os2 = sfnt_os2(sfnt_of(gapped));
+        CHECK(os2.first_char == 0x41 && os2.last_char == 0x4E00);
+        CHECK(os2.unicode_range[0] == 1 && os2.unicode_range[1] == (1u << 27));
+    }
+}
+
+// A seac of e and acute, both above it, whichever way its charstring comes
+// to its endchar: inside a subroutine, before a byte nothing reads, or as its
+// last byte. Each alone keeps both and draws the source's outline, within
+// the estimate.
+static void test_subset_cff_seac(void)
+{
+    rbttext_face face = open_data_face("rbttext_subset_cff_seac.otf");
+    if (!face)
+        return;
+    for (uint32_t glyph = 1; glyph <= 3; glyph++)
+    {
+        const uint32_t one[1] = {glyph};
+        Blob out = take_subset(face, one, 1, __LINE__);
+        if (!out.data)
+            return;
+        CHECK(sfnt_glyph_count(sfnt_of(out)) == 6);
+        rbttext_face reopened = open_blob_face(out, 0);
+        if (!reopened)
+            return;
+        const uint32_t from = take_outline(face, glyph, outline_a, __LINE__);
+        const uint32_t to = take_outline(reopened, glyph, outline_b, __LINE__);
+        expect_segments(outline_b, to, outline_a, from, __LINE__);
+        CHECK(from > 0);
+        expect_estimate_holds(face, one, 1, __LINE__);
+    }
+}
+
+// A CID-keyed CFF: CID = GID, FDSelect's entries Font DICTs, Font DICT
+// 1's markers gone, every width the source's.
+static void test_subset_cid(void)
+{
+    Blob font = blob_of_data("rbttext_subset_cid.otf");
+    rbttext_face face = open_blob_face(font, 0);
+    if (!face)
+        return;
+    const uint32_t some[6] = {1, 3, 4, 5, 7, 9};
+    Blob out = take_subset(face, some, 6, __LINE__);
+    if (!out.data)
+        return;
+    expect_tables(out, cff_tables, 7, __LINE__);
+    CHECK(expect_same_glyphs(face, out, some, 6, __LINE__) != NULL);
+    expect_cff_widths(font, out, some, 6, __LINE__);
+    CffFont f;
+    CHECK(cff_font(sfnt_of(out), &f) && f.cid);
+    for (uint32_t g = 0; g < f.glyph_count; g++)
+    {
+        uint32_t cid = UINT32_MAX, fd = UINT32_MAX;
+        CHECK(cff_charset(&f, g, &cid) && cid == g);
+        CHECK(cff_fd(&f, g, &fd) && fd < f.fd_array.count);
+    }
+    static const uint8_t notice[19] = {'R', 'b', 't', 'T', 'e', 'x', 't', 'M', 'a', 'r',
+                                       'k', 'e', 'r', 'N', 'o', 't', 'i', 'c', 'e'};
+    static const uint8_t reserved[3] = {139 + 7, 12, 63};
+    CHECK(sfnt_contains(sfnt_of(font), notice, sizeof(notice)) && sfnt_contains(sfnt_of(font), reserved, 3));
+    CHECK(!sfnt_contains(sfnt_of(out), notice, sizeof(notice)));
+    CHECK(!sfnt_contains(sfnt_of(out), reserved, 3));
+}
+
+// 12 21 and reserved DICT operators gone with their operands.
+static void test_subset_cff_ops(void)
+{
+    Blob font = blob_of_data("rbttext_subset_cff_ops.otf");
+    rbttext_face face = open_blob_face(font, 0);
+    if (!face)
+        return;
+    const uint32_t glyphs[1] = {1};
+    Blob out = take_subset(face, glyphs, 1, __LINE__);
+    if (!out.data)
+        return;
+    static const uint8_t postscript[23] = {'R', 'b', 't', 'T', 'e', 'x', 't', 'P', 'o', 's', 't', 'S',
+                                           'c', 'r', 'i', 'p', 't', 'M', 'a', 'r', 'k', 'e', 'r'};
+    static const uint8_t top_marker[3] = {28, 0x5A, 0xA5};
+    static const uint8_t private_marker[3] = {248, 137, 22};
+    CHECK(sfnt_contains(sfnt_of(font), postscript, sizeof(postscript)));
+    CHECK(sfnt_contains(sfnt_of(font), top_marker, 3) && sfnt_contains(sfnt_of(font), private_marker, 3));
+    CHECK(!sfnt_contains(sfnt_of(out), postscript, sizeof(postscript)));
+    CHECK(!sfnt_contains(sfnt_of(out), top_marker, 3));
+    CHECK(!sfnt_contains(sfnt_of(out), private_marker, 3));
+    CffFont f;
+    CHECK(cff_font(sfnt_of(out), &f) && !cff_dict_find(&f.top, 1221, NULL) && !cff_dict_find(&f.top, 1263, NULL));
+    CHECK(expect_same_glyphs(face, out, glyphs, 1, __LINE__) != NULL);
+}
+
+// The bombs: the subroutine bomb at 16 MiB, the moveto bomb, the glyph past
+// HB_CFF_MAX_OPS and the one that fails to draw.
+#define BOMB_MOVES 1
+#define BOMB_LONG 2
+#define BOMB_BROKEN 3
+#define BOMB_LINES_FIRST 4
+#define BOMB_LINES 1000
+static void test_subset_bombs(void)
+{
+    rbttext_face face = open_data_face("rbttext_subset_cff_bombs.otf");
+    if (!face)
+        return;
+    static uint32_t lines[BOMB_LINES];
+    for (uint32_t i = 0; i < BOMB_LINES; i++)
+        lines[i] = BOMB_LINES_FIRST + i;
+    clock_t start = clock();
+    if (!expect_subset_refused(face, lines, BOMB_LINES, 16u << 20, 16, RBT_RESULT_LIMIT, UINT64_MAX, "max_size",
+                               __LINE__))
+        return;
+    clock_t end = clock();
+    printf("  the subroutine bomb refused at 16 MiB in %.4f s of CPU\n", (double)(end - start) / CLOCKS_PER_SEC);
+    const uint32_t moves[1] = {BOMB_MOVES};
+    start = clock();
+    Blob out = take_subset(face, moves, 1, __LINE__);
+    end = clock();
+    printf("  the moveto bomb's subset in %.4f s of CPU\n", (double)(end - start) / CLOCKS_PER_SEC);
+    if (out.data)
+    {
+        CHECK(out.size < 4096);
+        CHECK(expect_same_glyphs(face, out, moves, 1, __LINE__) != NULL);
+    }
+    const uint32_t long_glyph[1] = {BOMB_LONG};
+    expect_subset_refused(face, long_glyph, 1, UINT64_MAX, 16, RBT_RESULT_TEXT_NOT_A_FONT, 0, "glyph 2", __LINE__);
+    const uint32_t broken[1] = {BOMB_BROKEN};
+    expect_subset_refused(face, broken, 1, UINT64_MAX, 16, RBT_RESULT_TEXT_NOT_A_FONT, 0, "glyph 3", __LINE__);
+}
+
+// The capacity and max_size, each at the size and one byte under.
+static void test_subset_capacity(void)
+{
+    rbttext_face a = open_face(&font_a, 0);
+    if (!a)
+        return;
+    const uint32_t glyphs[2] = {A_LOWER_A, A_UPPER_A};
+    Blob out = take_subset(a, glyphs, 2, __LINE__);
+    if (!out.data)
+        return;
+    CHECK(out.size < 65536);
+    expect_subset_refused(a, glyphs, 2, UINT64_MAX, out.size - 1, RBT_RESULT_LIMIT, out.size, "capacity", __LINE__);
+    expect_subset_refused(a, glyphs, 2, out.size - 1, 0, RBT_RESULT_LIMIT, UINT64_MAX, "max_size", __LINE__);
+    uint64_t size = SUBSET_SIZE_SENTINEL;
+    CHECK(rbttext_face_write_subset(a, glyphs, 2, out.size, NULL, 0, &size, NULL) == RBT_RESULT_OK);
+    CHECK(size == out.size);
+    uint8_t *buffer = (uint8_t *)track_memory((size_t)out.size * 2);
+    if (!buffer)
+        return;
+    memset(buffer, SUBSET_MARK, (size_t)out.size * 2);
+    size = SUBSET_SIZE_SENTINEL;
+    CHECK(rbttext_face_write_subset(a, glyphs, 2, out.size, buffer, out.size * 2, &size, NULL) == RBT_RESULT_OK);
+    CHECK(size == out.size && memcmp(buffer, out.data, (size_t)out.size) == 0);
+    CHECK(all_marked(buffer + out.size, (size_t)out.size));
+}
+
+// A collection's second face, written alone, is font B's own subset.
+static void test_subset_collection(void)
+{
+    rbttext_face second = open_face(&font_ab_collection, 1);
+    rbttext_face b = open_face(&font_b, 0);
+    if (!second || !b)
+        return;
+    const uint32_t glyphs[2] = {B_LOWER_A, B_HAN_ONE};
+    Blob out = take_subset(second, glyphs, 2, __LINE__);
+    if (!out.data)
+        return;
+    uint32_t version = 0;
+    CHECK(sfnt_u32(sfnt_of(out), 0, &version) && version == 0x00010000u);
+    CHECK(same_blob(out, take_subset(b, glyphs, 2, __LINE__)));
+    CHECK(expect_same_glyphs(second, out, glyphs, 2, __LINE__) != NULL);
+}
+
+// A variable face at two instances: two static fonts, each within half a
+// unit of the face's outline.
+static void test_subset_variable(void)
+{
+    const RBTTEXT_VARIATION weight = {0x77676874u, 637.0f};
+    rbttext_face plain = open_data_face("rbttext_variable_abc.ttf");
+    rbttext_face varied = open_data_face_at("rbttext_variable_abc.ttf", &weight);
+    if (!plain || !varied)
+        return;
+    const uint32_t glyphs[3] = {glyph_of(plain, 0x61), glyph_of(plain, 0x62), glyph_of(plain, 0x63)};
+    Blob a = take_subset(plain, glyphs, 3, __LINE__);
+    Blob b = take_subset(varied, glyphs, 3, __LINE__);
+    if (!a.data || !b.data)
+        return;
+    CHECK(!same_blob(a, b));
+    expect_tables(b, glyf_tables, 8, __LINE__);
+    rbttext_face reopened = open_blob_face(b, 0);
+    if (!reopened)
+        return;
+    for (int i = 0; i < 3; i++)
+    {
+        const uint32_t from = take_outline(varied, glyphs[i], outline_a, __LINE__);
+        const uint32_t to = take_outline(reopened, glyphs[i], outline_b, __LINE__);
+        CHECK(from == to && from > 0);
+        float worst = 0.0f;
+        for (uint32_t s = 0; s < from && s < to; s++)
+        {
+            CHECK(outline_a[s].kind == outline_b[s].kind);
+            const float d[6] = {outline_a[s].x - outline_b[s].x,   outline_a[s].y - outline_b[s].y,
+                                outline_a[s].x1 - outline_b[s].x1, outline_a[s].y1 - outline_b[s].y1,
+                                outline_a[s].x2 - outline_b[s].x2, outline_a[s].y2 - outline_b[s].y2};
+            for (int k = 0; k < 6; k++)
+                worst = fabsf(d[k]) > worst ? fabsf(d[k]) : worst;
+        }
+        CHECK(worst <= 0.5f + 1.0f / 64.0f);
+    }
+}
+
+// Faces a subset can't be made of.
+static void test_subset_unsupported(void)
+{
+    static const char *const names[4] = {"rbttext_varc_edges.ttf", "rbttext_test_cff2.otf",
+                                         "rbttext_subset_cff2_var.otf", "rbttext_subset_glyf_cff.ttf"};
+    static const char *const needles[4] = {"VARC", "CFF2", "CFF2", "both"};
+    const uint32_t one = 1;
+    for (int i = 0; i < 4; i++)
+    {
+        rbttext_face face = open_data_face(names[i]);
+        if (face && !expect_subset_refused(face, &one, 1, UINT64_MAX, 16, RBT_RESULT_UNSUPPORTED, 0, needles[i],
+                                           __LINE__))
+            return;
+    }
+    // No outline table at all.
+    const TableEdit edits[2] = {{"glyf", NULL, 0, true}, {"loca", NULL, 0, true}};
+    rbttext_face none = open_blob_face(rewrite_sfnt(sfnt_of_bytes(&font_a), edits, 2), 0);
+    if (none)
+        expect_subset_refused(none, &one, 1, UINT64_MAX, 16, RBT_RESULT_UNSUPPORTED, 0, "no glyf or CFF", __LINE__);
+}
+
+// The C-built variants, written out for a font tool (--write-fonts).
+static bool write_blob(const char *dir, const char *name, Blob b)
+{
+    char path[1024];
+    snprintf(path, sizeof(path), "%s/%s", dir, name);
+    FILE *file = b.data ? fopen(path, "wb") : NULL;
+    if (!file)
+        return false;
+    bool ok = fwrite(b.data, 1, (size_t)b.size, file) == (size_t)b.size;
+    return fclose(file) == 0 && ok;
+}
+
+static bool write_subset_fonts(const char *dir)
+{
+    static const uint32_t fs_types[14] = {0,      2,      4,      8,      0x0006, 0x000E, 0x00F1,
+                                          0xFC00, 0x0102, 0x0104, 0x010C, 0x0200, 0x0208, 0x0100};
+    bool ok = true;
+    char name[64];
+    for (int i = 0; i < 14; i++)
+    {
+        snprintf(name, sizeof(name), "rbttext_subset_fstype_%04x.ttf", fs_types[i]);
+        ok = write_blob(dir, name, fs_type_font(fs_types[i])) && ok;
+    }
+    ok = write_blob(dir, "rbttext_subset_no_os2.ttf", no_os2_font()) && ok;
+    ok = write_blob(dir, "rbttext_subset_os2_v0_68.ttf", short_os2_font(0, 68, 0)) && ok;
+    ok = write_blob(dir, "rbttext_subset_os2_v1_78.ttf", short_os2_font(1, 78, 0)) && ok;
+    ok = write_blob(dir, "rbttext_subset_os2_v2_95.ttf", short_os2_font(2, 95, 0)) && ok;
+    ok = write_blob(dir, "rbttext_subset_os2_v5_99.ttf", short_os2_font(5, 99, 0)) && ok;
+    ok = write_blob(dir, "rbttext_subset_post_2_5.ttf", post_font(POST_2_5)) && ok;
+    ok = write_blob(dir, "rbttext_subset_post_12.ttf", post_font(POST_12_BYTES)) && ok;
+    ok = write_blob(dir, "rbttext_subset_post_none.ttf", post_font(POST_NONE)) && ok;
+    ok = write_blob(dir, "rbttext_subset_deep_64.ttf", deep_font(64)) && ok;
+    ok = write_blob(dir, "rbttext_subset_deep_65.ttf", deep_font(65)) && ok;
+    ok = write_blob(dir, "rbttext_subset_flag_repeat.ttf", flag_repeat_font(0, 255)) && ok;
+    destroy_tracked();
+    return ok;
+}
+
 static void run(const char *name, void (*test)(void))
 {
     current_test = name;
@@ -5438,6 +7381,7 @@ int main(int argc, char **argv)
         ok = write_file(argv[2], "rbttext_test_b.ttf", &font_b) && ok;
         ok = write_file(argv[2], "rbttext_test_ab.ttc", &font_ab_collection) && ok;
         ok = write_file(argv[2], "rbttext_test_edges.ttf", &font_edges) && ok;
+        ok = write_subset_fonts(argv[2]) && ok;
         printf(ok ? "rbttext_tests: fonts written to %s\n" : "rbttext_tests: couldn't write fonts to %s\n", argv[2]);
         return ok ? 0 : 1;
     }
@@ -5524,6 +7468,43 @@ int main(int argc, char **argv)
     RUN(test_edges_add_layout);
     RUN(test_edges_save_load);
     RUN(test_edges_varc);
+
+    // A glyph's outline (card A111).
+    RUN(test_outline_arguments);
+    RUN(test_outline_square);
+    RUN(test_outline_quadratic);
+    RUN(test_outline_cubic);
+    RUN(test_outline_variable);
+    RUN(test_outline_empty);
+    RUN(test_outline_colour);
+    RUN(test_outline_failed);
+    RUN(test_outline_budget);
+    RUN(test_outline_cap);
+    RUN(test_outline_capacity);
+    RUN(test_outline_not_finite);
+    RUN(test_outline_closed);
+    RUN(test_outline_edges);
+
+    // A face's subset (card A112).
+    RUN(test_subset_arguments);
+    RUN(test_subset_order);
+    RUN(test_subset_glyf);
+    RUN(test_subset_fs_type);
+    RUN(test_subset_short_os2);
+    RUN(test_subset_post);
+    RUN(test_subset_composites);
+    RUN(test_subset_flag_repeat);
+    RUN(test_subset_deep);
+    RUN(test_subset_cff);
+    RUN(test_subset_cff_seac);
+    RUN(test_subset_cid);
+    RUN(test_subset_cff_ops);
+    RUN(test_subset_bombs);
+    RUN(test_subset_bound);
+    RUN(test_subset_capacity);
+    RUN(test_subset_collection);
+    RUN(test_subset_variable);
+    RUN(test_subset_unsupported);
 
     printf("rbttext_tests: %d tests, %d passed, %d pending (not implemented yet), %d failed\n", tests_run,
            tests_passed, tests_pending, tests_failed);

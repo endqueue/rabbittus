@@ -37,7 +37,8 @@
  *   Built and run on the Mac 2026-11-15.
  * - Linux (glibc): malloc and the rest replaced in the executable,
  *   forwarding to glibc's own (as alloctrace.h's Linux path); the image
- *   ranges from dl_iterate_phdr. Written, not compiled.
+ *   ranges from dl_iterate_phdr. Built and run on the Fedora desktop
+ *   (2026-12-24: rabbittustests' two allocation-failure tests over it).
  * - Windows: the executable's import slots for the CRT's heap functions
  *   pointed at the hooks for the region's length (as alloctrace.h does for
  *   RtlAllocateHeap), so only the executable's own calls reach them, which

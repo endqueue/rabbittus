@@ -89,6 +89,8 @@ add_library(rabbittus STATIC
         src/math/rbtmathnoise_internal.hpp
         src/math/rbtmathfunctions.cpp
         src/math/rbtmathfunctions_internal.hpp
+        src/math/rbtmathsolar.cpp
+        src/math/rbtmathsolar_internal.hpp
         src/sync/rbtsync_internal.hpp
         src/sync/rbtsyncnet.cpp
         src/text/rbttext_internal.hpp
@@ -96,6 +98,7 @@ add_library(rabbittus STATIC
         src/text/rbttext_cadfonts.cpp
         src/text/rbttext_layout.cpp
         src/text/rbttext_atlas.cpp
+        src/text/rbttext_subset.cpp
         src/jobs/rbtjobs.cpp
         src/rbtoverlap.hpp
         src/rbtstale.hpp
@@ -134,6 +137,7 @@ add_library(rabbittus STATIC
         include/math/rbtmathclouds.h
         include/math/rbtmathnoise.h
         include/math/rbtmathfunctions.h
+        include/math/rbtmathsolar.h
         include/sync/rbtsyncnet.h
         include/text/rbttext.h
         include/jobs/rbtjobs.h
@@ -506,16 +510,26 @@ target_link_libraries(rabbittus PRIVATE eqstd)
 # decision, with the tests' expected values checked again. Each is built
 # with floating-point contraction off, as RbtMath's polygons are.
 #
-# HarfBuzz 14.6.0 (MIT): shaping, and glyph outlines through its draw
-# callbacks, so FreeType isn't needed. Its one-file amalgamation, with no
-# optional dependency (no FreeType, GLib, ICU or CoreText): its own Unicode
-# data, the same on every platform.
+# HarfBuzz 14.6.0 (MIT): shaping, glyph outlines through its draw callbacks
+# (so FreeType isn't needed) and a face's subset (card A112). Its one-file
+# amalgamation of the subsetter, harfbuzz-subset.cc, which holds every source
+# harfbuzz.cc does but the platform and optional backends this build never
+# compiles, plus the subsetter's (both can't be compiled: every symbol would
+# be defined twice), with no optional dependency (no FreeType, GLib, ICU or
+# CoreText): its own Unicode data, the same on every platform. Compiled from
+# a changed copy of its src/ in the build directory, nine changes named in
+# cmake/rbttext_harfbuzz_changes.cmake, configure failing where one no
+# longer applies; the fetched tree is never edited. The copy is also the
+# include directory, so rbttext_subset.cpp reads the code it calls.
 declare_vendored_or_fetch_sources(harfbuzz harfbuzz
         https://github.com/harfbuzz/harfbuzz.git 14.6.0
-        src/harfbuzz.cc)
+        src/harfbuzz-subset.cc)
 FetchContent_MakeAvailable(harfbuzz)
-add_library(rbttext_harfbuzz STATIC ${harfbuzz_SOURCE_DIR}/src/harfbuzz.cc)
-target_include_directories(rbttext_harfbuzz PUBLIC ${harfbuzz_SOURCE_DIR}/src)
+include(cmake/rbttext_harfbuzz_changes.cmake)
+set(RBTTEXT_HARFBUZZ_COPY ${CMAKE_CURRENT_BINARY_DIR}/rbttext_harfbuzz/src)
+rbttext_harfbuzz_changed_copy(${harfbuzz_SOURCE_DIR} ${RBTTEXT_HARFBUZZ_COPY})
+add_library(rbttext_harfbuzz STATIC ${RBTTEXT_HARFBUZZ_COPY}/harfbuzz-subset.cc)
+target_include_directories(rbttext_harfbuzz PUBLIC ${RBTTEXT_HARFBUZZ_COPY})
 set_target_properties(rbttext_harfbuzz PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_STANDARD 17)
 target_link_libraries(rabbittus PRIVATE rbttext_harfbuzz)
 # HarfBuzz's work budget for one glyph's drawing (hb-limits.hh's
@@ -837,7 +851,8 @@ set(RABBITTUS_HOSEK_RGB_INC ${RABBITTUS_SHADER_INC_DIR}/rbtrend_hosek_rgb.inc CA
 # No floating-point contraction wherever results must be the same bits on
 # every platform (card A63; cmake/rabbittus_no_contract.cmake chooses the
 # flag by the compiler's ID): RbtMath's noise (rbtmathnoise.h, "Same bits"),
-# elementary functions (rbtmathfunctions.h), polygons (with Clipper2, whose
+# elementary functions (rbtmathfunctions.h), the sun's position
+# (rbtmathsolar.h), polygons (with Clipper2, whose
 # intersections are part of a boolean's result), BVHs (a cast, an overlap
 # and a sweep) and shell media (rbtmathmedium.h, its exponential
 # rbtmathfunctions.h's); RbtText and its four dependencies (a layout's
@@ -849,9 +864,9 @@ rabbittus_no_contract(
         TARGETS rbtmath_clipper2 rbttext_harfbuzz rbttext_msdfgen rbttext_sheenbidi rbttext_unibreak
         SOURCES src/math/rbtmathnoise.cpp src/math/rbtmathfunctions.cpp src/math/rbtmathpoly.cpp
                 src/math/rbtmathbvh.cpp src/math/rbtmathmedium.cpp src/math/rbtmathfog.cpp
-                src/math/rbtmathclouds.cpp
+                src/math/rbtmathclouds.cpp src/math/rbtmathsolar.cpp
                 src/text/rbttext.cpp src/text/rbttext_layout.cpp src/text/rbttext_atlas.cpp
-                src/text/rbttext_cadfonts.cpp
+                src/text/rbttext_cadfonts.cpp src/text/rbttext_subset.cpp
                 src/render/rbtrendlit.cpp)
 
 if (NOT MSVC)
@@ -956,6 +971,20 @@ if (RABBITTUS_BUILD_TESTS)
     add_executable(rbttext_bits_tests tests/rbttext_bits_tests.c)
     target_link_libraries(rbttext_bits_tests PRIVATE rabbittus)
     add_test(NAME rbttext_bits_tests COMMAND rbttext_bits_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/rbttext)
+    # Outlines taken beside glyphs generated from one face (card A111): it
+    # starts threads, so it carries the label -tsan runs by.
+    add_executable(rbttext_threads_tests tests/rbttext_threads_tests.cpp)
+    target_link_libraries(rbttext_threads_tests PRIVATE rabbittus Threads::Threads)
+    add_test(NAME rbttext_threads_tests COMMAND rbttext_threads_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/data/rbttext)
+    set_tests_properties(rbttext_threads_tests PROPERTIES LABELS threads)
+    # What an outline and the atlas's drawing cost, measured by hand in
+    # Release: built, not registered.
+    add_executable(rbttext_outline_bench tests/rbttext_outline_bench.c)
+    target_link_libraries(rbttext_outline_bench PRIVATE rabbittus)
+    # What a face's subset costs (card A112), measured by hand in Release:
+    # built, not registered.
+    add_executable(rbttext_bench tests/rbttext_bench.c)
+    target_link_libraries(rbttext_bench PRIVATE rabbittus)
     # RbtJobs' contract (card L12): the scheduler check, serial runs and the
     # reference pool, which starts threads; run under -tsan too.
     # The Debug builds' overlap check every module opens its calls with
@@ -1074,6 +1103,32 @@ if (RABBITTUS_BUILD_TESTS)
     # platform's libm (RBTMATH_TODO.md). Run by hand, Release.
     add_executable(rbtmathfunctions_bench tests/rbtmathfunctions_bench.c)
     target_link_libraries(rbtmathfunctions_bench PRIVATE rabbittus)
+    # RbtMath's position of the sun (rbtmathsolar.h, card A89): against JPL
+    # Horizons' directions, the edges and every refusal; and, through its
+    # internal header, the declination and the refraction against NOAA's own
+    # spreadsheet (tests/data/rbtmathsolar, README.md: the tools).
+    add_executable(rbtmathsolar_tests tests/rbtmathsolar_tests.c)
+    target_link_libraries(rbtmathsolar_tests PRIVATE rabbittus)
+    rabbittus_no_contract(TARGETS rbtmathsolar_tests)
+    add_test(NAME rbtmathsolar_tests COMMAND rbtmathsolar_tests)
+    add_executable(rbtmathsolar_internal_tests tests/rbtmathsolar_internal_tests.cpp)
+    target_include_directories(rbtmathsolar_internal_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/math)
+    target_link_libraries(rbtmathsolar_internal_tests PRIVATE rabbittus)
+    rabbittus_no_contract(TARGETS rbtmathsolar_internal_tests)
+    add_test(NAME rbtmathsolar_internal_tests COMMAND rbtmathsolar_internal_tests)
+    # The same bits on every platform: against the reference program's
+    # (tests/rbtmathsolar_reference.c, run by hand), alone, with subnormals
+    # flushed, and split over the reference pool, which starts threads, so it
+    # carries the label -tsan runs by.
+    add_executable(rbtmathsolar_bits_tests tests/rbtmathsolar_bits_tests.c)
+    target_link_libraries(rbtmathsolar_bits_tests PRIVATE rabbittus Threads::Threads)
+    rabbittus_no_contract(TARGETS rbtmathsolar_bits_tests)
+    add_test(NAME rbtmathsolar_bits_tests COMMAND rbtmathsolar_bits_tests)
+    set_tests_properties(rbtmathsolar_bits_tests PROPERTIES LABELS threads)
+    # Numbers, not a test: a position's cost (RBTMATH_TODO.md). Run by hand,
+    # Release.
+    add_executable(rbtmathsolar_bench tests/rbtmathsolar_bench.c)
+    target_link_libraries(rbtmathsolar_bench PRIVATE rabbittus)
     # Numbers, not a test: samples a second per kind, dimension and fractal,
     # and a terrain chunk's proxy (RBTMATH_TODO.md). Run by hand, Release.
     add_executable(rbtmathnoise_bench tests/rbtmathnoise_bench.c)

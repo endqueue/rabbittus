@@ -12,8 +12,9 @@
 
 // The batcher (rbtrendbatch.h). A frame's records go straight into a
 // transient span taken at rbtrend_batch_begin(); the add calls check
-// everything first, then write, so a refused call adds nothing. What each
-// kind keeps in a record's eight vec4s (rbtrend_batch_vert.slang reads them):
+// everything first, then write, so a refused call adds nothing. A record is
+// built whole, then copied into the span once. What each kind keeps in a
+// record's eight vec4s (rbtrend_batch_vert.slang reads them):
 //
 //   quad:   r0 origin, r1 edge x, r2 edge y, r3.w flags, r4 color, r5 uv rect
 //   circle: r0 centre, r1 radius x, r2 radius y, r3.w flags, r4 color,
@@ -165,19 +166,18 @@ static RBT_RESULT rbtrend_batch_room(rbtrend_batch batch, uint64_t count, RBTREN
 	return RBT_RESULT_OK;
 }
 
-// The next record, its run extended or begun. The room was checked; the
-// runs array may still fail to grow.
-static RBT_RESULT rbtrend_batch_next(rbtrend_batch batch, uint32_t kind, rbtrend_batch_record **out_record, RBTREND_ERROR *error) {
+// [record] as the next, its run extended or begun. The room was checked; the
+// runs array may still fail to grow. The span is write-combined memory: a
+// record goes into it by one copy, front to back, and is never read there.
+static RBT_RESULT rbtrend_batch_push_record(rbtrend_batch batch, uint32_t kind, const rbtrend_batch_record &record, RBTREND_ERROR *error) {
 	if (batch->runs.empty() || batch->runs[batch->runs.size() - 1].kind != kind) {
 		rbtrend_batch_run run{kind, batch->count, 0};
 		if (batch->runs.push(run) != EQ_SUCCESS)
 			return rbtrend_fail(error, RBT_RESULT_OUT_OF_MEMORY, "out of memory for the batch's runs");
 	}
 	batch->runs[batch->runs.size() - 1].count++;
-	rbtrend_batch_record *record = (rbtrend_batch_record *)batch->span.data + batch->count;
-	memset(record, 0, sizeof(*record));
+	memcpy((rbtrend_batch_record *)batch->span.data + batch->count, &record, sizeof(record));
 	batch->count++;
-	*out_record = record;
 	return RBT_RESULT_OK;
 }
 
@@ -558,15 +558,15 @@ RBT_RESULT rbtrend_batch_add_quads(rbtrend_batch batch, const RBTREND_BATCH_QUAD
 		return rbtrend_fail(out_error, RBT_RESULT_OUT_OF_MEMORY, "out of memory for the batch's runs");
 	for (uint32_t i = 0; i < count; ++i) {
 		const RBTREND_BATCH_QUAD &q = quads[i];
-		rbtrend_batch_record *r     = nullptr;
-		if (const RBT_RESULT next = rbtrend_batch_next(batch, KIND_QUAD, &r, out_error))
-			return next;
-		put3(r->r[0], q.origin, 0.0f);
-		put3(r->r[1], q.edge_x, 0.0f);
-		put3(r->r[2], q.edge_y, 0.0f);
-		r->r[3][3] = (float)(KIND_QUAD | (q.textured ? QUAD_TEXTURED : 0u));
-		memcpy(r->r[4], q.color, sizeof(q.color));
-		memcpy(r->r[5], q.uv_rect, sizeof(q.uv_rect));
+		rbtrend_batch_record r{};
+		put3(r.r[0], q.origin, 0.0f);
+		put3(r.r[1], q.edge_x, 0.0f);
+		put3(r.r[2], q.edge_y, 0.0f);
+		r.r[3][3] = (float)(KIND_QUAD | (q.textured ? QUAD_TEXTURED : 0u));
+		memcpy(r.r[4], q.color, sizeof(q.color));
+		memcpy(r.r[5], q.uv_rect, sizeof(q.uv_rect));
+		if (const RBT_RESULT pushed = rbtrend_batch_push_record(batch, KIND_QUAD, r, out_error))
+			return pushed;
 	}
 	return RBT_RESULT_OK;
 }
@@ -594,15 +594,15 @@ RBT_RESULT rbtrend_batch_add_circles(rbtrend_batch batch, const RBTREND_BATCH_CI
 		return rbtrend_fail(out_error, RBT_RESULT_OUT_OF_MEMORY, "out of memory for the batch's runs");
 	for (uint32_t i = 0; i < count; ++i) {
 		const RBTREND_BATCH_CIRCLE &c = circles[i];
-		rbtrend_batch_record *r       = nullptr;
-		if (const RBT_RESULT next = rbtrend_batch_next(batch, KIND_CIRCLE, &r, out_error))
-			return next;
-		put3(r->r[0], c.center, 0.0f);
-		put3(r->r[1], c.radius_x, 0.0f);
-		put3(r->r[2], c.radius_y, 0.0f);
-		r->r[3][3] = (float)KIND_CIRCLE;
-		memcpy(r->r[4], c.color, sizeof(c.color));
-		set4(r->r[5], c.inner, c.start_angle, c.sweep_angle, 0.0f);
+		rbtrend_batch_record r{};
+		put3(r.r[0], c.center, 0.0f);
+		put3(r.r[1], c.radius_x, 0.0f);
+		put3(r.r[2], c.radius_y, 0.0f);
+		r.r[3][3] = (float)KIND_CIRCLE;
+		memcpy(r.r[4], c.color, sizeof(c.color));
+		set4(r.r[5], c.inner, c.start_angle, c.sweep_angle, 0.0f);
+		if (const RBT_RESULT pushed = rbtrend_batch_push_record(batch, KIND_CIRCLE, r, out_error))
+			return pushed;
 	}
 	return RBT_RESULT_OK;
 }
@@ -688,17 +688,17 @@ RBT_RESULT rbtrend_batch_add_line(rbtrend_batch batch, const RBTREND_BATCH_LINE 
 		const bool has_next  = (i + 1 < n || l.closed) && segments[next_i].joined_before && next_i != i;
 		const segment &prev  = segments[(i + n - 1) % n];
 		const segment &after = segments[next_i];
-		rbtrend_batch_record *r = nullptr;
-		if (const RBT_RESULT next = rbtrend_batch_next(batch, KIND_LINE, &r, out_error))
-			return next;
-		put3(r->r[0], s.a, phase);
-		put3(r->r[1], s.b, l.width * scale);
-		put3(r->r[2], has_prev ? prev.a : s.a, l.join == RBTREND_BATCH_JOIN_MITER ? l.miter_limit : 1.0f);
-		put3(r->r[3], has_next ? after.b : s.b, (float)(KIND_LINE | cap_join | (has_prev ? LINE_HAS_PREV : 0u) | (has_next ? LINE_HAS_NEXT : 0u)));
-		memcpy(r->r[4], l.color, sizeof(l.color));
-		memcpy(r->r[5], dashes, sizeof(float) * 4);
-		memcpy(r->r[6], dashes + 4, sizeof(float) * 4);
-		set4(r->r[7], 0.0f, 0.0f, pattern_px, 0.0f);
+		rbtrend_batch_record r{};
+		put3(r.r[0], s.a, phase);
+		put3(r.r[1], s.b, l.width * scale);
+		put3(r.r[2], has_prev ? prev.a : s.a, l.join == RBTREND_BATCH_JOIN_MITER ? l.miter_limit : 1.0f);
+		put3(r.r[3], has_next ? after.b : s.b, (float)(KIND_LINE | cap_join | (has_prev ? LINE_HAS_PREV : 0u) | (has_next ? LINE_HAS_NEXT : 0u)));
+		memcpy(r.r[4], l.color, sizeof(l.color));
+		memcpy(r.r[5], dashes, sizeof(float) * 4);
+		memcpy(r.r[6], dashes + 4, sizeof(float) * 4);
+		set4(r.r[7], 0.0f, 0.0f, pattern_px, 0.0f);
+		if (const RBT_RESULT pushed = rbtrend_batch_push_record(batch, KIND_LINE, r, out_error))
+			return pushed;
 		if (pattern_px > 0.0f)
 			phase = fmodf(phase + distance2(s.a_px, s.b_px), pattern_px);
 	}
@@ -732,17 +732,17 @@ RBT_RESULT rbtrend_batch_add_glyphs(rbtrend_batch batch, const RBTREND_BATCH_GLY
 		return rbtrend_fail(out_error, RBT_RESULT_OUT_OF_MEMORY, "out of memory for the batch's runs");
 	for (uint32_t i = 0; i < count; ++i) {
 		const RBTREND_BATCH_GLYPH &g = glyphs[i];
-		rbtrend_batch_record *r      = nullptr;
-		if (const RBT_RESULT next = rbtrend_batch_next(batch, KIND_GLYPH, &r, out_error))
-			return next;
-		put3(r->r[0], g.origin, 0.0f);
-		put3(r->r[1], g.edge_x, 0.0f);
-		put3(r->r[2], g.edge_y, 0.0f);
-		r->r[3][3] = (float)KIND_GLYPH;
-		memcpy(r->r[4], g.color, sizeof(g.color));
-		memcpy(r->r[5], g.uv_rect, sizeof(g.uv_rect));
-		memcpy(r->r[6], g.outline_color, sizeof(g.outline_color));
-		set4(r->r[7], g.outline_width, (float)g.layer, 0.0f, 0.0f);
+		rbtrend_batch_record r{};
+		put3(r.r[0], g.origin, 0.0f);
+		put3(r.r[1], g.edge_x, 0.0f);
+		put3(r.r[2], g.edge_y, 0.0f);
+		r.r[3][3] = (float)KIND_GLYPH;
+		memcpy(r.r[4], g.color, sizeof(g.color));
+		memcpy(r.r[5], g.uv_rect, sizeof(g.uv_rect));
+		memcpy(r.r[6], g.outline_color, sizeof(g.outline_color));
+		set4(r.r[7], g.outline_width, (float)g.layer, 0.0f, 0.0f);
+		if (const RBT_RESULT pushed = rbtrend_batch_push_record(batch, KIND_GLYPH, r, out_error))
+			return pushed;
 	}
 	return RBT_RESULT_OK;
 }

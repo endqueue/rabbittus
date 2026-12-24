@@ -188,9 +188,6 @@ typedef struct rbtrend_instance_t {
 	RBT_QUARANTINE
 	rbtrend_instance_t() = default;
 	~rbtrend_instance_t();
-	/* The serial the next view, sampler or buffer made on the instance
-	 * takes (rbtrend_instance_next_serial); 0 is no handle's. */
-	uint64_t next_serial{1};
 
 	RBTREND_INSTANCE_DESC desc{};
 	/* What every recording of one frame index is made into: an allocator,
@@ -331,10 +328,11 @@ typedef struct rbtrend_instance_t {
 	 * the instance (rbtrendcontext.h, "Threads"). */
 	rbtrend_command_list reporting_list{nullptr};
 	/* Every binding layout core alive (rbtrend_binding_layout_core): what a
-	 * new binding layout looks for one of the same bindings in. Written only
-	 * by the thread using the instance, by creating a layout and by releasing
-	 * a core's last holder. */
-	std::vector<rbtrend_binding_layout_core *> binding_layout_cores{};
+	 * new binding layout looks for one of the same bindings in. Written by
+	 * creating a layout, on any thread, and by releasing a core's last
+	 * holder, on the thread using the instance: under binding_layout_mutex. */
+	using binding_layout_core_list = std::vector<rbtrend_binding_layout_core *>;
+	binding_layout_core_list binding_layout_cores{};
 	/* What Rend draws with itself (rbtrendbuiltin_internal.hpp), made as
 	 * first needed. */
 	rbtrend_builtins builtins{};
@@ -351,34 +349,67 @@ typedef struct rbtrend_instance_t {
 	 * what it uses can be read under release_mutex. Under release_mutex. */
 	std::vector<rbtrend_command_list> compiled_lists{};
 	/* Debug builds' check of the rule in rbtrendcontext.h ("Threads"),
-	 * RBTREND_ENTER's. In every build, so the struct is the same in each. */
+	 * RBTREND_ENTER's. In every build, so the struct is the same in each. The
+	 * creates that may overlap the rest open `making` instead. */
 	rbt_overlap entered{};
 	/* Guards release_queue, release_head and upload_batch_waiting, and makes
 	 * a new submit_serial and the batch it carried change together for
 	 * rbtrend_instance_retire; and compiled_lists, with each list's
 	 * listed and stale. It is what
 	 * lets a destroy call come from any thread: retiring only pushes an
-	 * entry under it. It is never held while a release function runs. */
+	 * entry under it. It is never held while a release function runs. The
+	 * creates that may run on another thread hold it for a count or a copy
+	 * of the queue's waiting entries, never across an allocation; growth
+	 * under it (compiled_lists, ray tracing's tables) is the thread's using
+	 * the instance. */
 	std::mutex release_mutex{};
+
+	/* What the creates of shaders, binding layouts, samplers and pipelines
+	 * write, on any thread, beside the thread using the instance
+	 * (rbtrendcontext.h, "Making shaders and pipelines"). Each RBT_ROLE_GAP
+	 * from anything else, by padding on both sides, so no such write takes a
+	 * line from under the thread that draws; never by alignas, since the
+	 * instance is malloc'ed, on 16 bytes. */
+	char gap_before_next_serial[RBT_ROLE_GAP]{};
+	/* The serial the next view, sampler, buffer or top level made on the
+	 * instance takes (rbtrend_instance_next_serial); 0 is no handle's. */
+	std::atomic<uint64_t> next_serial{1};
+	char gap_before_binding_layout_mutex[RBT_ROLE_GAP]{};
+	/* Guards binding_layout_cores and every core's holders. A leaf: never
+	 * held with release_mutex, across a call into Carrottus GPU or across an
+	 * allocation. */
+	std::mutex binding_layout_mutex{};
+	char gap_before_making[RBT_ROLE_GAP]{};
+	/* Debug builds' check of those creates, RBTREND_ENTER_MAKING's: any number
+	 * may be inside at once, none while the instance is destroyed. In every
+	 * build, as entered is. */
+	rbt_shared_overlap making{};
+	char gap_after_making[RBT_ROLE_GAP]{};
 } rbtrend_instance_t;
 
-/* A serial for a view, sampler or buffer being made on [instance], unique
- * among every handle the instance ever makes: what tells a handle from a
+/* A serial for a view, sampler, buffer or top level being made on
+ * [instance], unique among every handle the instance ever makes: what tells a handle from a
  * later one at the same address once the first is freed. A material keeps
  * the serial of each resource it holds, so setting the same one again
  * changes nothing (rbtrend_material_t::resource_serial). Called by a
- * creation, which the instance's one caller at a time makes. */
+ * creation, a sampler's on any thread: only uniqueness matters, which
+ * relaxed order keeps. */
 inline uint64_t rbtrend_instance_next_serial(rbtrend_instance instance) {
-	return instance->next_serial++;
+	return instance->next_serial.fetch_add(1, std::memory_order_relaxed);
 }
 
 /* Debug builds' check of the rule in rbtrendcontext.h ("Threads"): one
  * caller at a time inside an instance, which may be a different thread from
  * call to call (../rbtoverlap.hpp). Every call that takes the instance or
  * a handle of it opens with RBTREND_ENTER on the instance, but the ones the
- * header excepts: the get_ and find calls, the destroys, and the
- * recordings, which open with RBTREND_ENTER_LIST on their own list. */
+ * header excepts: the get_ and find calls (but those that make what they
+ * return on their first call), the destroys, the recordings, which open
+ * with RBTREND_ENTER_LIST on their own list, and the creates of shaders,
+ * binding layouts, samplers and pipelines, which open with
+ * RBTREND_ENTER_MAKING as RBT_ROLE_SHARE; the instance's destroy opens that
+ * as RBT_ROLE_ALONE. */
 #define RBTREND_ENTER(instance, who) RBT_ENTER((instance)->entered, "rbtrend", who, "instance")
+#define RBTREND_ENTER_MAKING(instance, role, who) RBT_ENTER_SHARED((instance)->making, role, "rbtrend", who, "instance")
 #define RBTREND_ENTER_LIST(list, who) RBT_ENTER((list)->entered, "rbtrend", who, "list")
 
 /* How what a compile or a submit reads reports why it fails
@@ -1292,10 +1323,12 @@ typedef struct rbtrend_compute_pipeline_t {
  * Carrottus GPU object, on every backend.
  *
  * Held by each layout handle and each binding set made through one; freed,
- * and taken off the instance's list, when the last holder is released. Every
- * holder is released on the thread using the instance (a handle's or set's
- * release function, or a failed create), so [holders] needs no lock. Plain
- * data: calloc'd, freed with free. */
+ * and taken off the instance's list, when the last holder is released. A
+ * layout is made on any thread, so [holders] is read and written under the
+ * instance's binding_layout_mutex. The pools, the sets and their counts are
+ * the thread's using the instance: a set's create and release alone touch
+ * them, and holders are released only there (a handle's or set's release
+ * function, or a failed set create). Plain data: calloc'd, freed with free. */
 struct rbtrend_binding_layout_core {
 	rbtrend_instance instance;
 	/* Sorted by _binding; _name is NULL in every one. */
@@ -1314,12 +1347,15 @@ struct rbtrend_binding_layout_core {
 	 * at a time. Always has room for every set of every pool. */
 	crgpu_descriptor_set *free_sets;
 	uint32_t free_set_count;
-	/* Layout handles and binding sets holding the core. */
+	/* Layout handles and binding sets holding the core. Under the instance's
+	 * binding_layout_mutex. */
 	uint32_t holders;
 };
 
 /* Drops one holder of [core], and frees it when that was the last. NULL is
- * accepted. */
+ * accepted. Called on the thread using the instance only: freeing a core
+ * destroys its descriptor pools, which Carrottus GPU doesn't let overlap other
+ * calls on the device. */
 void rbtrend_binding_layout_core_release(rbtrend_binding_layout_core *core);
 
 typedef struct rbtrend_binding_layout_t {

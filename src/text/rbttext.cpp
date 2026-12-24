@@ -10,7 +10,7 @@
 // Rabbittus Text's faces and fallback chains (RBTTEXT_TODO.md). An outline face is
 // HarfBuzz's blob, face and font over the caller's bytes; a stroke face is
 // arrays of its own. Layouts are in rbttext_layout.cpp, glyph generation and
-// atlases in rbttext_atlas.cpp.
+// atlases, and a glyph's outline as a path, in rbttext_atlas.cpp.
 
 // ---- Objects ------------------------------------------------------------------
 

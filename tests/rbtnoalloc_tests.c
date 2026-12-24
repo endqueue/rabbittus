@@ -12,7 +12,8 @@
 // places, alone and split on a pool; Rabbittus Math's elementary functions,
 // each over 10,000 elements; Rabbittus Math's fog, each call over 4,096
 // points, and a noise volume's slice baked and read; Rabbittus Jobs' reference pool running a task; Rabbittus Text laying the
-// same label out again with a layout it keeps. Rend's frame needs a GPU:
+// same label out again with a layout it keeps, and taking a glyph's outline
+// again. Rend's frame needs a GPU:
 // ../rabbittustests measures it.
 //
 // Written in C, as the other tests of C headers are. Takes Rabbittus Text's data
@@ -25,6 +26,7 @@
 #include "math/rbtmathfog.h"
 #include "math/rbtmathfunctions.h"
 #include "math/rbtmathnoise.h"
+#include "math/rbtmathsolar.h"
 #include "text/rbttext.h"
 #include <math.h>
 #include <stdbool.h>
@@ -918,6 +920,40 @@ static void test_functions(void)
     }
 }
 
+// ---- Rabbittus Math's position of the sun -----------------------------------------------
+//
+// 1,000 instants from one place a frame, each refraction: nothing allocates
+// (rbtmathsolar.h, "Allocation").
+
+enum { SOLAR_INSTANTS = 1000 };
+static RBTMATH_SOLAR_INSTANT solar_instants[SOLAR_INSTANTS];
+static RBTMATH_SOLAR_POSITION solar_positions[SOLAR_INSTANTS];
+
+static void test_solar(void)
+{
+    for (int i = 0; i < SOLAR_INSTANTS; i++)
+    {
+        solar_instants[i].year        = 2024;
+        solar_instants[i].month       = (uint16_t)(1 + i % 12);
+        solar_instants[i].day         = (uint16_t)(1 + i % 28);
+        solar_instants[i].utc_seconds = (double)((i * 7919) % 86400);
+    }
+    RBTMATH_SOLAR_POSITION_DESC desc;
+    memset(&desc, 0, sizeof(desc));
+    desc.base.type         = RBT_STRUCT_TYPE_MATH_SOLAR_POSITION_DESC;
+    desc.latitude_degrees  = 51.5;
+    desc.longitude_degrees = -0.1;
+    desc.delta_t_seconds   = 69.0;
+    start_counting();
+    for (int f = 0; f < FRAMES; f++)
+    {
+        desc.refraction = f % 2 ? RBTMATH_SOLAR_REFRACTION_STANDARD : RBTMATH_SOLAR_REFRACTION_NONE;
+        CHECK(rbtmath_solar_compute_positions(&desc, solar_instants, SOLAR_INSTANTS, solar_positions, NULL) == RBT_RESULT_OK);
+    }
+    stop_counting();
+    report("Rabbittus Math's position of the sun at 1,000 instants");
+}
+
 // ---- Rabbittus Math's fog and baked noise volumes ---------------------------------------
 //
 // Each fog call over 4,096 points a frame, a WORLEY volume's slice baked and
@@ -1212,6 +1248,34 @@ static void test_text(const char *dir)
     rbttext_layout_destroy(layout);
     rbttext_chain_destroy(chain);
     rbttext_face_destroy(face);
+
+    // The variable 'a''s outline counted and filled, again after a first
+    // draw, on a face of its own at its default, with no bitmaps: HarfBuzz,
+    // linked in this executable, counts as ours too.
+    face = NULL;
+    CHECK(rbttext_face_create(&fd, &face, NULL) == RBT_RESULT_OK);
+    uint32_t glyph = 0;
+    static RBTTEXT_OUTLINE_SEGMENT segments[256];
+    if (face && rbttext_face_find_glyph(face, 'a', &glyph) == RBT_RESULT_OK)
+    {
+        uint32_t count = 0;
+        CHECK(rbttext_face_get_glyph_outline(face, glyph, 256, segments, 256, &count, NULL) == RBT_RESULT_OK);
+        CHECK(count > 0);
+        uint32_t wrong = 0;
+        start_counting();
+        for (int f = 0; f < FRAMES; f++)
+        {
+            uint32_t counted = 0, filled = 0;
+            if (rbttext_face_get_glyph_outline(face, glyph, 256, NULL, 0, &counted, NULL) != RBT_RESULT_OK ||
+                rbttext_face_get_glyph_outline(face, glyph, 256, segments, counted, &filled, NULL) != RBT_RESULT_OK ||
+                counted != count || filled != count)
+                wrong++;
+        }
+        stop_counting();
+        CHECK(wrong == 0);
+        report("Rabbittus Text taking one glyph's outline again, counted then filled");
+    }
+    rbttext_face_destroy(face);
     free(font);
 }
 
@@ -1230,6 +1294,7 @@ int main(int argc, char **argv)
     test_bvh();
     test_noise();
     test_functions();
+    test_solar();
     test_fog();
     test_clouds();
     test_jobs();

@@ -13,7 +13,8 @@
 // outline comes from HarfBuzz's draw callbacks into an msdfgen shape, in em
 // units; msdfgen makes its MTSDF, which is quantised to RGBA8. An atlas packs
 // the images into pages with a skyline packer, keeps a rectangle per page of
-// what changed, and saves to and loads from bytes.
+// what changed, and saves to and loads from bytes. A glyph's outline as a path
+// comes from the same draw callbacks, into the caller's array.
 
 // ---- Outlines -------------------------------------------------------------------
 
@@ -27,7 +28,88 @@
 // draws it. Never started lower: a budget run out cuts an outline silently.
 static const int64_t GLYPH_BUDGET = (int64_t)RBTTEXT_HB_BUDGET_GLYPH;
 
-// What the draw callbacks build: a shape in em units, y up, its edges
+// A glyph's outline as a path (rbttext_face_get_glyph_outline()): its segments
+// counted and checked as they are drawn and, on the writing pass, stored.
+struct outline_path
+{
+    RBTTEXT_OUTLINE_SEGMENT *segments; // null on the counting pass
+    uint64_t room;                     // of [segments]: past it, counted and not stored
+    uint64_t max_segments;             // the caller's cap, below UINT32_MAX
+    uint64_t count;                    // every segment so far, MOVE and CLOSE included
+    float start_x;                     // the open contour's start
+    float start_y;
+    bool drawn;      // the open contour has a segment, so its MOVE is written
+    bool not_finite; // a coordinate drawn is not finite
+    // The subset's bound (rbttext_draw_bound(), card A112): each segment
+    // summed at its Type 2 size in [bytes] from [pen], the last point
+    // summed, nothing stored.
+    bool bound;
+    uint64_t bytes;
+    double pen_x;
+    double pen_y;
+};
+
+// The bound's sizes (rbttext_subset.cpp, step 2a): a Type 2 operand of an
+// integer within 107, 1131 or 32767 takes 1, 2 or 3 bytes, any other 5
+// (Adobe TN 5177, "Charstring Number Encoding"); a segment or a contour's
+// move 4 for its operator (an escape, a flex's fd), a move's coordinates 5
+// each: the flattened move's delta is from Type 2's pen, the last point the
+// charstring named, which the draw, closing back to the contour's start,
+// doesn't show.
+static const uint64_t BOUND_OPERATOR_BYTES = 4;
+static const uint64_t BOUND_FRACTION_BYTES = 5;
+// A charstring's numbers are 16.16, and a float holds 24 bits: from 256 on,
+// a point's fraction may be rounded away, and an operand to or from it look
+// like the integer it isn't (card A129).
+static const double BOUND_EXACT_BELOW = 256.0;
+// One interpreted operation, each of which HarfBuzz's budget counts, writes a
+// number of 5 bytes at most, or an operator of 2 (a call or a hint, nothing).
+static const uint64_t BOUND_OPERATION_BYTES = 5;
+
+// The size of the operand from [from] to [to], one axis of two points drawn.
+static uint64_t operand_bytes(double from, double to)
+{
+    if (!(fabs(from) < BOUND_EXACT_BELOW) || !(fabs(to) < BOUND_EXACT_BELOW))
+        return BOUND_FRACTION_BYTES;
+    const double delta = to - from;
+    if (delta != floor(delta) || !(fabs(delta) <= 32767.0))
+        return BOUND_FRACTION_BYTES;
+    const double size = fabs(delta);
+    return size <= 107.0 ? 1 : size <= 1131.0 ? 2 : 3;
+}
+
+// The bytes [segment] adds to the bound, the pen moved to its end.
+static uint64_t bound_bytes(outline_path *path, const RBTTEXT_OUTLINE_SEGMENT &segment)
+{
+    uint64_t bytes = BOUND_OPERATOR_BYTES;
+    double x = path->pen_x, y = path->pen_y;
+    switch (segment.kind)
+    {
+    case RBTTEXT_OUTLINE_SEGMENT_KIND_MOVE:
+        bytes += 2 * BOUND_FRACTION_BYTES;
+        break;
+    case RBTTEXT_OUTLINE_SEGMENT_KIND_LINE:
+        bytes += operand_bytes(x, segment.x) + operand_bytes(y, segment.y);
+        break;
+    case RBTTEXT_OUTLINE_SEGMENT_KIND_QUADRATIC:
+        bytes += operand_bytes(x, segment.x1) + operand_bytes(y, segment.y1);
+        bytes += operand_bytes(segment.x1, segment.x) + operand_bytes(segment.y1, segment.y);
+        break;
+    case RBTTEXT_OUTLINE_SEGMENT_KIND_CUBIC:
+        bytes += operand_bytes(x, segment.x1) + operand_bytes(y, segment.y1);
+        bytes += operand_bytes(segment.x1, segment.x2) + operand_bytes(segment.y1, segment.y2);
+        bytes += operand_bytes(segment.x2, segment.x) + operand_bytes(segment.y2, segment.y);
+        break;
+    default: // CLOSE: Type 2 closes a contour by the next move, or endchar
+        return 0;
+    }
+    path->pen_x = segment.x;
+    path->pen_y = segment.y;
+    return bytes;
+}
+
+// What the draw callbacks build: with [path], the outline as a path, the
+// shape's fields unused; else a shape in em units, y up, its edges
 // counted against the cap as they are built (rbttext.h, "Edges"). A
 // contour is added to the shape at its first edge, not at its move_to, so a
 // contour with no edge never reaches msdfgen, whose overlapping contour
@@ -36,6 +118,7 @@ static const int64_t GLYPH_BUDGET = (int64_t)RBTTEXT_HB_BUDGET_GLYPH;
 // edgeColoringSimple() skips it, so no pixel changes.
 struct outline_builder
 {
+    outline_path *path; // null for a shape
     msdfgen::Shape *shape;
     msdfgen::Contour *contour; // the open contour, once it has an edge
     msdfgen::Point2 last;
@@ -45,7 +128,7 @@ struct outline_builder
     uint32_t segments;  // the open contour's
     bool open;          // a contour is open: a move_to and no close yet
     bool failed;        // out of memory in a callback, which can't throw through HarfBuzz
-    bool refused;       // past the cap: nothing more is built
+    bool refused;       // past the shape's or the path's cap: nothing more is built
     int64_t budget;     // HarfBuzz's live work budget, 0 once refused
 };
 
@@ -106,6 +189,73 @@ static void add_edge(outline_builder *b, const msdfgen::EdgeHolder &edge)
     b->contour->addEdge(edge);
 }
 
+// Counts [segment] and, on the writing pass, stores it; the glyph refused if
+// it would take the count past the cap.
+static void path_add(outline_builder *b, const RBTTEXT_OUTLINE_SEGMENT &segment)
+{
+    outline_path *path = b->path;
+    if (path->count + 1 > path->max_segments)
+    {
+        refuse(b);
+        return;
+    }
+    if (path->segments && path->count < path->room)
+        path->segments[path->count] = segment;
+    if (path->bound)
+        path->bytes += bound_bytes(path, segment);
+    path->count++;
+}
+
+// Adds a LINE, QUADRATIC or CUBIC segment, the contour's MOVE first if it is
+// its first. A contour with no segment is never written.
+static void path_draw(outline_builder *b, const RBTTEXT_OUTLINE_SEGMENT &segment)
+{
+    outline_path *path = b->path;
+    if (b->refused || !b->open)
+        return;
+    if (!path->drawn)
+    {
+        if (!isfinite(path->start_x) || !isfinite(path->start_y))
+            path->not_finite = true;
+        RBTTEXT_OUTLINE_SEGMENT move = {};
+        move.kind = RBTTEXT_OUTLINE_SEGMENT_KIND_MOVE;
+        move.x = path->start_x;
+        move.y = path->start_y;
+        path_add(b, move);
+        if (b->refused)
+            return;
+        path->drawn = true;
+    }
+    if (!isfinite(segment.x1) || !isfinite(segment.y1) || !isfinite(segment.x2) || !isfinite(segment.y2) ||
+        !isfinite(segment.x) || !isfinite(segment.y))
+        path->not_finite = true;
+    path_add(b, segment);
+}
+
+static void path_close(outline_builder *b)
+{
+    const bool drawn = b->path->drawn;
+    b->open = false;
+    b->path->drawn = false;
+    if (b->refused || !drawn)
+        return;
+    RBTTEXT_OUTLINE_SEGMENT close = {};
+    close.kind = RBTTEXT_OUTLINE_SEGMENT_KIND_CLOSE;
+    path_add(b, close);
+}
+
+// HarfBuzz closes every path itself, so an open contour here is defensive.
+static void path_move(outline_builder *b, float x, float y)
+{
+    if (b->refused)
+        return;
+    if (b->open)
+        path_close(b);
+    b->open = true;
+    b->path->start_x = x + 0.0f; // + 0.0f: -0 is written +0, here and below
+    b->path->start_y = y + 0.0f;
+}
+
 static bool stopped(const outline_builder *b)
 {
     return b->failed || b->refused || !b->open;
@@ -114,6 +264,11 @@ static bool stopped(const outline_builder *b)
 static void move_to(hb_draw_funcs_t *, void *data, hb_draw_state_t *, float x, float y, void *)
 {
     outline_builder *b = (outline_builder *)data;
+    if (b->path)
+    {
+        path_move(b, x, y);
+        return;
+    }
     if (b->failed || b->refused)
         return;
     if (b->open)
@@ -125,6 +280,15 @@ static void move_to(hb_draw_funcs_t *, void *data, hb_draw_state_t *, float x, f
 static void line_to(hb_draw_funcs_t *, void *data, hb_draw_state_t *, float x, float y, void *)
 {
     outline_builder *b = (outline_builder *)data;
+    if (b->path)
+    {
+        RBTTEXT_OUTLINE_SEGMENT segment = {};
+        segment.kind = RBTTEXT_OUTLINE_SEGMENT_KIND_LINE;
+        segment.x = x + 0.0f;
+        segment.y = y + 0.0f;
+        path_draw(b, segment);
+        return;
+    }
     if (stopped(b))
         return;
     msdfgen::Point2 to = em_point(b, x, y);
@@ -147,6 +311,17 @@ static void quadratic_to(hb_draw_funcs_t *, void *data, hb_draw_state_t *, float
                          void *)
 {
     outline_builder *b = (outline_builder *)data;
+    if (b->path)
+    {
+        RBTTEXT_OUTLINE_SEGMENT segment = {};
+        segment.kind = RBTTEXT_OUTLINE_SEGMENT_KIND_QUADRATIC;
+        segment.x1 = cx + 0.0f;
+        segment.y1 = cy + 0.0f;
+        segment.x = x + 0.0f;
+        segment.y = y + 0.0f;
+        path_draw(b, segment);
+        return;
+    }
     if (stopped(b))
         return;
     msdfgen::Point2 control = em_point(b, cx, cy);
@@ -170,6 +345,19 @@ static void cubic_to(hb_draw_funcs_t *, void *data, hb_draw_state_t *, float c1x
                      float x, float y, void *)
 {
     outline_builder *b = (outline_builder *)data;
+    if (b->path)
+    {
+        RBTTEXT_OUTLINE_SEGMENT segment = {};
+        segment.kind = RBTTEXT_OUTLINE_SEGMENT_KIND_CUBIC;
+        segment.x1 = c1x + 0.0f;
+        segment.y1 = c1y + 0.0f;
+        segment.x2 = c2x + 0.0f;
+        segment.y2 = c2y + 0.0f;
+        segment.x = x + 0.0f;
+        segment.y = y + 0.0f;
+        path_draw(b, segment);
+        return;
+    }
     if (stopped(b))
         return;
     msdfgen::Point2 c1 = em_point(b, c1x, c1y);
@@ -194,6 +382,12 @@ static void cubic_to(hb_draw_funcs_t *, void *data, hb_draw_state_t *, float c1x
 static void close_path(hb_draw_funcs_t *, void *data, hb_draw_state_t *, void *)
 {
     outline_builder *b = (outline_builder *)data;
+    if (b->path)
+    {
+        if (b->open)
+            path_close(b);
+        return;
+    }
     if (b->open)
         close_contour(b);
 }
@@ -217,6 +411,102 @@ hb_draw_funcs_t *rbttext_create_draw_funcs(void)
     hb_draw_funcs_set_get_budget_remaining_func(funcs, budget_remaining, nullptr, nullptr);
     hb_draw_funcs_make_immutable(funcs);
     return funcs;
+}
+
+// ---- Outlines as paths --------------------------------------------------------
+
+// What one draw of a glyph as a path left.
+struct path_draw_result
+{
+    uint64_t count;
+    bool drawn;      // HarfBuzz read the glyph
+    bool refused;    // past the cap
+    bool spent;      // the budget run out, the cap not passed
+    bool not_finite; // a coordinate not finite
+};
+
+// Draws [glyph] once: counted and checked, and with [segments] its first
+// [room] segments stored.
+static path_draw_result draw_path(rbttext_face face, uint32_t glyph, uint32_t max_segments,
+                                  RBTTEXT_OUTLINE_SEGMENT *segments, uint32_t room)
+{
+    outline_path path = {};
+    path.segments = segments;
+    path.room = room;
+    // A count of UINT32_MAX is past every cap: it is what the cap's refusal gives.
+    path.max_segments = max_segments < UINT32_MAX ? max_segments : UINT32_MAX - 1;
+    outline_builder builder = {};
+    builder.path = &path;
+    builder.budget = GLYPH_BUDGET;
+    path_draw_result out = {};
+    out.drawn = hb_font_draw_glyph_or_fail(face->font, glyph, face->draw, &builder) != 0;
+    if (builder.open)
+        path_close(&builder); // the draw's end, defensively
+    out.count = path.count;
+    out.refused = builder.refused;
+    out.spent = !builder.refused && builder.budget <= 0;
+    out.not_finite = path.not_finite;
+    return out;
+}
+
+rbttext_bound_draw rbttext_draw_bound(rbttext_face face, uint32_t glyph)
+{
+    outline_path path = {};
+    path.max_segments = UINT32_MAX - 1;
+    path.bound = true;
+    outline_builder builder = {};
+    builder.path = &path;
+    builder.budget = GLYPH_BUDGET;
+    rbttext_bound_draw out = {};
+    out.drawn = hb_font_draw_glyph_or_fail(face->font, glyph, face->draw, &builder) != 0;
+    if (builder.open)
+        path_close(&builder);
+    out.spent = builder.refused || builder.budget <= 0;
+    // The larger of the two: the segments', and every operation's, which also
+    // covers what draws nothing and is written all the same (operands an
+    // operator leaves over, a seac's own, an empty glyph's width).
+    const uint64_t operations = (uint64_t)(GLYPH_BUDGET - (out.spent ? 0 : builder.budget));
+    const uint64_t operation_bytes = BOUND_OPERATION_BYTES * operations;
+    out.bytes = path.bytes > operation_bytes ? path.bytes : operation_bytes;
+    return out;
+}
+
+// Whether the face's table directory names a glyf, CFF or CFF2 table;
+// allocates nothing.
+static bool has_outline_table(rbttext_face face)
+{
+    hb_tag_t tags[16];
+    unsigned int start = 0;
+    for (;;)
+    {
+        unsigned int count = 16;
+        const unsigned int total = hb_face_get_table_tags(face->hb_face, start, &count, tags);
+        for (unsigned int i = 0; i < count; i++)
+        {
+            if (tags[i] == HB_TAG('g', 'l', 'y', 'f') || tags[i] == HB_TAG('C', 'F', 'F', ' ') ||
+                tags[i] == HB_TAG('C', 'F', 'F', '2'))
+                return true;
+        }
+        start += count;
+        if (count == 0 || start >= total)
+            return false;
+    }
+}
+
+// Whether the face gives [glyph] as COLR layers or paint, or as a PNG bitmap
+// (HarfBuzz's one blob, freed here).
+static bool has_colour_or_bitmap(rbttext_face face, uint32_t glyph)
+{
+    if (hb_ot_color_glyph_get_layers(face->hb_face, glyph, 0, nullptr, nullptr) > 0)
+        return true;
+    if (hb_ot_color_glyph_has_paint(face->hb_face, glyph))
+        return true;
+    if (!hb_ot_color_has_png(face->hb_face))
+        return false;
+    hb_blob_t *png = hb_ot_color_glyph_reference_png(face->font, glyph);
+    const bool has = hb_blob_get_length(png) > 0;
+    hb_blob_destroy(png);
+    return has;
 }
 
 // ---- Generation ---------------------------------------------------------------------
@@ -266,6 +556,17 @@ RBT_RESULT rbttext_glyph_render(rbttext_face face, uint32_t glyph, double pixels
         return rbttext_fail(error, RBT_RESULT_INVALID_ARGUMENT,
                            "pixels_per_em %g makes glyph %u's image larger than %u pixels a side", pixels_per_em, glyph,
                            RBTTEXT_MAX_IMAGE_SIDE);
+    // Points not finite (a VARC glyph's scales can give them) leave the
+    // bounds where bound() began, a width or height of -infinity: refused as
+    // one of NaN is above, and never cast.
+    if (!(width >= 0.0))
+        return rbttext_fail(error, RBT_RESULT_INVALID_ARGUMENT,
+                           "pixels_per_em %g gives glyph %u's image no width: its outline isn't finite", pixels_per_em,
+                           glyph);
+    if (!(height >= 0.0))
+        return rbttext_fail(error, RBT_RESULT_INVALID_ARGUMENT,
+                           "pixels_per_em %g gives glyph %u's image no height: its outline isn't finite", pixels_per_em,
+                           glyph);
     out_bounds->width = (uint32_t)width;
     out_bounds->height = (uint32_t)height;
     out_bounds->plane_left = (float)(left / pixels_per_em);
@@ -1000,6 +1301,82 @@ extern "C"
         {
             return rbttext_out_of_memory(out_error, "generating the glyph");
         }
+    }
+
+    // Marked Thread: in the header, so no overlap check.
+    RBT_RESULT rbttext_face_get_glyph_outline(rbttext_face face, uint32_t glyph, uint32_t max_segments,
+                                              RBTTEXT_OUTLINE_SEGMENT *segments, uint32_t capacity,
+                                              uint32_t *out_count, RBTTEXT_ERROR *out_error)
+    {
+        rbttext_clear_error(out_error);
+        if (out_count)
+            *out_count = 0;
+        if (!face)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "face is null");
+        if (RBT_STALE(face, "rbttext_face_get_glyph_outline", "face"))
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "face is destroyed");
+        if (face->kind != RBTTEXT_FACE_KIND_OUTLINE)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT,
+                                "face is a stroke face, whose glyphs are strokes, not outlines");
+        if (glyph >= face->metrics.glyph_count)
+            return rbttext_fail(out_error, RBT_RESULT_NOT_FOUND, "glyph %u is past the face's last glyph (%u)", glyph,
+                                face->metrics.glyph_count - 1);
+        if (max_segments == 0)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "max_segments is 0");
+        if (rbttext_missing(segments, capacity))
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "segments is null with a capacity of %u",
+                                capacity);
+        if (!out_count)
+            return rbttext_fail(out_error, RBT_RESULT_INVALID_ARGUMENT, "out_count is null");
+
+        // The counting pass finds every refusal but the last, so none of them
+        // writes to [segments].
+        const path_draw_result counted = draw_path(face, glyph, max_segments, nullptr, 0);
+        if (counted.refused)
+        {
+            *out_count = UINT32_MAX;
+            return rbttext_fail(out_error, RBT_RESULT_LIMIT, "glyph %u's outline is over max_segments of %u segments",
+                                glyph, max_segments);
+        }
+        if (counted.spent)
+            return rbttext_fail(out_error, RBT_RESULT_LIMIT,
+                                "glyph %u's outline ran out the work budget a glyph is drawn within", glyph);
+        if (counted.not_finite)
+            return rbttext_fail(out_error, RBT_RESULT_TEXT_NOT_A_FONT,
+                                "glyph %u's outline has a point that isn't finite", glyph);
+        if (!counted.drawn)
+        {
+            if (!has_outline_table(face))
+                return rbttext_fail(out_error, RBT_RESULT_UNSUPPORTED,
+                                    "face has no outlines (no glyf, CFF or CFF2 table)");
+            return rbttext_fail(out_error, RBT_RESULT_TEXT_NOT_A_FONT, "glyph %u's outline can't be read", glyph);
+        }
+        if (counted.count == 0 && has_colour_or_bitmap(face, glyph))
+            return rbttext_fail(out_error, RBT_RESULT_UNSUPPORTED,
+                                "glyph %u has no outline, but a bitmap or colour layers", glyph);
+        const uint32_t count = (uint32_t)counted.count;
+        if (capacity != 0 && capacity < count)
+        {
+            *out_count = count;
+            return rbttext_fail(out_error, RBT_RESULT_LIMIT,
+                                "glyph %u's outline is %u segments, over the capacity of %u", glyph, count, capacity);
+        }
+        if (capacity != 0)
+        {
+            // The writing pass, uncapped but for the count's own limit: it
+            // counts all HarfBuzz gives, so a difference either way is seen.
+            const path_draw_result written = draw_path(face, glyph, UINT32_MAX, segments, count);
+            if (written.count != counted.count || written.refused || written.spent || written.not_finite ||
+                !written.drawn)
+            {
+                const uint64_t stored = written.count < count ? written.count : count;
+                if (stored != 0)
+                    memset(segments, 0, (size_t)stored * sizeof(*segments));
+                return rbttext_out_of_memory(out_error, "drawing the glyph's outline");
+            }
+        }
+        *out_count = count;
+        return RBT_RESULT_OK;
     }
 
     RBT_RESULT rbttext_atlas_create(const RBTTEXT_ATLAS_DESC *desc, rbttext_atlas *out_atlas, RBTTEXT_ERROR *out_error)

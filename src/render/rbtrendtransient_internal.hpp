@@ -32,8 +32,9 @@ struct rbtrend_transient_chunk {
 
 struct rbtrend_transient_frame {
 	std::vector<rbtrend_transient_chunk *> chunks;
-	/* The chunk spans are being taken from: an index into chunks. Chunks
-	 * before it are full for this frame, chunks after it untouched. */
+	/* Where the next ordinary span looks first: an index into chunks, or
+	 * past its end. Chunks before it are done with for this frame; those
+	 * after it are untouched, or dedicated and so full. */
 	size_t current{0};
 	/* Goes up each time the frame is rewound, and a span carries the value
 	 * it was taken under: a span of an earlier turn of this frame index is

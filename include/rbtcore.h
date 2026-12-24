@@ -178,7 +178,8 @@ typedef enum RBT_RESULT RBT_ENUM_BASE {
 	RBT_RESULT_NOT_FOUND = 4,
 	/** The call, or the part of it asked for, isn't built yet. */
 	RBT_RESULT_NOT_IMPLEMENTED = 5,
-	/** Over a limit the caller set. */
+	/** Over a limit the caller set, or a fixed one the module's header
+	 * names. */
 	RBT_RESULT_LIMIT = 6,
 	/** Valid input using a feature this module doesn't handle. */
 	RBT_RESULT_UNSUPPORTED = 7,
@@ -242,11 +243,16 @@ typedef enum RBT_RESULT RBT_ENUM_BASE {
 	/* Rabbittus Text (text/rbttext.h) */
 
 	/** Bytes that aren't a font in the format the call reads (OpenType or
-	 * TrueType, or a Hershey, LFF or SHX font), or one too broken to read. */
+	 * TrueType, or a Hershey, LFF or SHX font), or one too broken to read,
+	 * or one HarfBuzz's subsetter can't subset within its limits or memory. */
 	RBT_RESULT_TEXT_NOT_A_FONT = 6001,
 	/** Saved atlas bytes made with other settings, other faces or another
 	 * version of the glyph generator: well formed, but not this atlas. */
 	RBT_RESULT_TEXT_ATLAS_MISMATCH = 6002,
+	/** A font whose own embedding bits (OpenType's OS/2 `fsType`) forbid
+	 * what the call would write: a subset of its outlines. Nothing is
+	 * written; the font's outlines are still readable another way. */
+	RBT_RESULT_TEXT_EMBEDDING_FORBIDDEN = 6003,
 } RBT_RESULT;
 
 /**
@@ -326,7 +332,7 @@ typedef enum RBT_STRUCT_TYPE RBT_ENUM_BASE {
 	RBT_STRUCT_TYPE_AUDIO_SPATIAL_DESC = 3010, /**< RBTAUDIO_SPATIAL_DESC, chained onto RBTAUDIO_MIXER_DESC. */
 	RBT_STRUCT_TYPE_AUDIO_ATTENUATION_DESC = 3011, /**< RBTAUDIO_ATTENUATION_DESC. */
 
-	/* Rabbittus Math (math/rbtmathbvh.h, math/rbtmathpoly.h, math/rbtmathnoise.h) */
+	/* Rabbittus Math (math/rbtmathbvh.h, math/rbtmathpoly.h, math/rbtmathnoise.h, math/rbtmathsolar.h) */
 	RBT_STRUCT_TYPE_MATH_MESH_BVH_DESC = 4000, /**< RBTMATH_MESH_BVH_DESC. */
 	RBT_STRUCT_TYPE_MATH_INSTANCE_BVH_DESC = 4001, /**< RBTMATH_INSTANCE_BVH_DESC. */
 	RBT_STRUCT_TYPE_MATH_CAST_DESC = 4002, /**< RBTMATH_CAST_DESC. */
@@ -336,6 +342,7 @@ typedef enum RBT_STRUCT_TYPE RBT_ENUM_BASE {
 	RBT_STRUCT_TYPE_MATH_BOX_BVH_DESC = 4006, /**< RBTMATH_BOX_BVH_DESC. */
 	RBT_STRUCT_TYPE_MATH_NOISE_DESC = 4007, /**< RBTMATH_NOISE_DESC. */
 	RBT_STRUCT_TYPE_MATH_NOISE_WARP_DESC = 4008, /**< RBTMATH_NOISE_WARP_DESC. */
+	RBT_STRUCT_TYPE_MATH_SOLAR_POSITION_DESC = 4009, /**< RBTMATH_SOLAR_POSITION_DESC. */
 
 	/* Rend (render/rbtrend*.h) */
 	RBT_STRUCT_TYPE_REND_INSTANCE_DESC = 5000, /**< RBTREND_INSTANCE_DESC. */

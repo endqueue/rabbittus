@@ -18,6 +18,7 @@
 #include <atomic>
 #include <stdio.h>
 #include <thread>
+#include <vector>
 
 static int failures = 0;
 
@@ -257,6 +258,47 @@ static void overlap_once(rbt_overlap &guard, const char *what, F call)
     CHECK(guard.reports.load() == before + 1);
 }
 
+#if _DEBUG
+// The role Rend's creates of shaders, layouts, samplers and pipelines enter
+// their instance's `making` guard in (rbtrendcontext.h, "Making shaders and
+// pipelines"), and the instance's destroy.
+static const rbt_role MAKING_ROLE = RBT_ROLE_SHARE;
+static const rbt_role MAKING_DESTROY_ROLE = RBT_ROLE_ALONE;
+
+// That guard's rule: any number of creates inside at once, none reported; a
+// destroy beside one reported, either way round; and the guard every other
+// call opens still reporting a real overlap.
+static void test_making_guard()
+{
+    const uint32_t thread_count = 8;
+    rbt_shared_overlap making;
+    std::atomic<uint32_t> inside{0};
+    std::vector<std::thread> threads;
+    for (uint32_t i = 0; i < thread_count; ++i)
+        threads.emplace_back([&] {
+            RBT_ENTER_SHARED(making, MAKING_ROLE, "test", "create", "object");
+            // Leaves only once all eight are in.
+            inside.fetch_add(1);
+            while (inside.load() < thread_count)
+                std::this_thread::yield();
+        });
+    for (std::thread &thread : threads)
+        thread.join();
+    if (making.reports.load() != 0)
+        printf("FAIL: eight creates at once: %u overlap report(s), 0 expected\n", making.reports.load());
+    CHECK(making.reports.load() == 0);
+
+    printf("rbtoverlap_tests: three overlap reports are expected next\n");
+    fflush(stdout);
+    shared_overlap_once(making, MAKING_ROLE, "a destroy beside a create", 1,
+                        [&] { RBT_ENTER_SHARED(making, MAKING_DESTROY_ROLE, "test", "destroy", "object"); });
+    shared_overlap_once(making, MAKING_DESTROY_ROLE, "a create beside a destroy", 1,
+                        [&] { RBT_ENTER_SHARED(making, MAKING_ROLE, "test", "create", "object"); });
+    rbt_overlap entered;
+    overlap_once(entered, "two other calls at once", [&] { enter_once(&entered); });
+}
+#endif
+
 int main()
 {
     test_volume_reads();
@@ -270,6 +312,7 @@ int main()
     }
     return 0;
 #else
+    test_making_guard();
     // Two threads inside one object at once: one report, by the second.
     {
         rbt_overlap guard;
@@ -449,6 +492,57 @@ int main()
         // A getter that takes no object's state is no exception: the slot
         // reads only the BLAS, and is checked too.
         overlap_once(blas.entered, "rbtrend_blas_get_slot", [&] { (void)rbtrend_blas_get_slot(&blas); });
+    }
+    // Rend's getters that make its own shaders and layouts on their first
+    // call: under the instance, each opening its guard itself. An out
+    // argument of NULL is refused right after the check.
+    {
+        rbtrend_instance_t instance;
+        printf("rbtoverlap_tests: six overlap reports are expected next, one for each of Rend's getters that make on first use\n");
+        fflush(stdout);
+        overlap_once(instance.entered, "rbtrend_instance_get_fullscreen_vertex_shader", [&] { (void)rbtrend_instance_get_fullscreen_vertex_shader(&instance, nullptr, nullptr); });
+        overlap_once(instance.entered, "rbtrend_lit_get_shader", [&] { (void)rbtrend_lit_get_shader(&instance, RBTREND_LIT_SHADER_SURFACE_FRAGMENT, nullptr, nullptr); });
+        overlap_once(instance.entered, "rbtrend_lit_get_scene_layout", [&] { (void)rbtrend_lit_get_scene_layout(&instance, nullptr, nullptr); });
+        overlap_once(instance.entered, "rbtrend_lit_get_shadow_layout", [&] { (void)rbtrend_lit_get_shadow_layout(&instance, nullptr, nullptr); });
+        overlap_once(instance.entered, "rbtrend_lit_get_material_layout", [&] { (void)rbtrend_lit_get_material_layout(&instance, nullptr, nullptr); });
+        overlap_once(instance.entered, "rbtrend_lit_get_layered_material_layout", [&] { (void)rbtrend_lit_get_layered_material_layout(&instance, nullptr, nullptr); });
+    }
+    // Rend's creates that may run beside any other call (rbtrendcontext.h,
+    // "Making shaders and pipelines"): inside `making`, not `entered`.
+    // Unreported beside each other and beside another call on the instance,
+    // reported beside the instance's destroy. Each refuses its NULL desc
+    // right after the check.
+    {
+        struct
+        {
+            const char *name;
+            void (*call)(rbtrend_instance instance);
+        } static const creates[6] = {
+            {"rbtrend_shader_create", [](rbtrend_instance i) { (void)rbtrend_shader_create(i, nullptr, nullptr, nullptr); }},
+            {"rbtrend_binding_layout_create", [](rbtrend_instance i) { (void)rbtrend_binding_layout_create(i, nullptr, 0, nullptr, nullptr); }},
+            {"rbtrend_binding_layout_create_from_shaders", [](rbtrend_instance i) { (void)rbtrend_binding_layout_create_from_shaders(i, nullptr, 0, 0, nullptr, nullptr); }},
+            {"rbtrend_sampler_create", [](rbtrend_instance i) { (void)rbtrend_sampler_create(i, nullptr, nullptr, nullptr); }},
+            {"rbtrend_graphics_pipeline_create", [](rbtrend_instance i) { (void)rbtrend_graphics_pipeline_create(i, nullptr, nullptr, nullptr); }},
+            {"rbtrend_compute_pipeline_create", [](rbtrend_instance i) { (void)rbtrend_compute_pipeline_create(i, nullptr, nullptr, nullptr); }},
+        };
+        rbtrend_instance_t instance;
+        printf("rbtoverlap_tests: six overlap reports are expected next, one for each of Rend's creates that may overlap any call but a destroy\n");
+        fflush(stdout);
+        for (const auto &create : creates)
+        {
+            shared_overlap_once(instance.making, MAKING_DESTROY_ROLE, create.name, 1, [&] { create.call(&instance); });
+            shared_overlap_once(instance.making, MAKING_ROLE, create.name, 0, [&] { create.call(&instance); });
+            std::atomic<bool> inside{false};
+            std::atomic<bool> release{false};
+            std::thread holder(hold, &instance.entered, &inside, &release);
+            while (!inside.load())
+                std::this_thread::yield();
+            create.call(&instance);
+            release.store(true);
+            holder.join();
+        }
+        CHECK(instance.entered.reports.load() == 0);
+        CHECK(instance.making.reports.load() == 6);
     }
     if (failures)
     {

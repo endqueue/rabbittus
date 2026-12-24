@@ -17,13 +17,14 @@
  * @par Threads
  * The rule is in rbtrendcontext.h ("Threads"). Shaders, pipelines, binding
  * layouts and binding sets are each used by one caller at a time with
- * everything else of their instance. A binding layout's sets share the
- * layout's descriptor pools, and a destroyed set is given back to them
- * inside a later call on the instance, so sets of different layouts are not
- * independent of each other either. The blend presets,
- * rbtrend_vertex_element_type_get_size() and
- * rbtrend_vertex_layout_get_element_index() take no handle, so they may run
- * at once with anything.
+ * everything else of their instance, but their creates, which may
+ * overlap any call on the instance but its destroy ("Making shaders and
+ * pipelines" there). A binding layout's sets share the layout's descriptor
+ * pools, and a destroyed set is given back to them inside a later call on
+ * the instance, so sets of different layouts are not independent of each
+ * other either. The blend presets, rbtrend_vertex_element_type_get_size()
+ * and rbtrend_vertex_layout_get_element_index() take no handle, so they may
+ * run at once with anything.
  */
 
 #include "rbtrendbuffers.h"
@@ -110,6 +111,12 @@ typedef struct rbtrend_binding_layout_t *rbtrend_binding_layout;
  *
  * @p bindings is copied, so it only has to live for this call.
  *
+ * Thread: may overlap any call on the same instance, and on any
+ * other instance of its device, but its own instance's destroy (card A88;
+ * rbtrendcontext.h, "Threads", "Making shaders and pipelines"). What it
+ * reads (@p bindings and their names) is the caller's to keep alive and
+ * unchanged until it returns.
+ *
  * @param[in] instance      Instance whose device the layout is created on.
  * @param[in] bindings      The slots, in any order.
  * @param[in] binding_count Number of elements in @p bindings. From 1 to
@@ -160,6 +167,12 @@ RBT_RESULT rbtrend_binding_layout_create(
  * length, each shader declaring the members up to the last it reads, but
  * the shorter's members must be the first of the longer's: the same names,
  * types, offsets, array counts and strides.
+ *
+ * Thread: may overlap any call on the same instance, and on any
+ * other instance of its device, but its own instance's destroy (card A88;
+ * rbtrendcontext.h, "Threads", "Making shaders and pipelines"). What it
+ * reads (@p shaders and each shader they name) is the caller's to keep
+ * alive and unchanged until it returns.
  *
  * @param[in] instance     Instance whose device the layout is created on.
  * @param[in] shaders      The shaders whose declarations make the layout:
@@ -662,6 +675,12 @@ crgpu_blend_attachment_desc rbtrend_get_blend_additive(void);
 /**
  * @brief Creates a graphics pipeline.
  *
+ * Thread: may overlap any call on the same instance, and on any
+ * other instance of its device, but its own instance's destroy (card A88;
+ * rbtrendcontext.h, "Threads", "Making shaders and pipelines"). What it
+ * reads (@p desc, what it points to, and the shaders and binding layouts it
+ * names) is the caller's to keep alive and unchanged until it returns.
+ *
  * @param[in] instance Instance whose device the pipeline is created on.
  * @param[in]  desc         Pipeline configuration. Only read during the
  *                          call.
@@ -824,6 +843,12 @@ typedef struct rbtrend_compute_pipeline_t *rbtrend_compute_pipeline;
 
 /**
  * @brief Creates a compute pipeline.
+ *
+ * Thread: may overlap any call on the same instance, and on any
+ * other instance of its device, but its own instance's destroy (card A88;
+ * rbtrendcontext.h, "Threads", "Making shaders and pipelines"). What it
+ * reads (@p desc, what it points to, and the shader and binding layouts it
+ * names) is the caller's to keep alive and unchanged until it returns.
  *
  * @param[in] instance Instance whose device the pipeline is created on.
  * @param[in]  desc         Pipeline configuration. Only read during the

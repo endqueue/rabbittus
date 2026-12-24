@@ -160,35 +160,38 @@ static RBT_RESULT rbtrend_transient_take(
 	rbtrend_transient_arena &arena = instance->transient;
 	rbtrend_transient_frame &frame = arena.frames[instance->frame_index];
 
-	// The current chunk, or the first after it with room. The ones after it
-	// are empty, and a chunk passed over stays passed over until the frame
-	// is rewound: nothing goes back to fill its tail.
+	// A span larger than a chunk gets one made for it alone, full at once.
+	// Any other takes the current chunk, or the first after it with room:
+	// the ones after it are empty, or a larger span's own and full. A chunk
+	// passed over stays passed over until the frame is rewound: nothing goes
+	// back to fill its tail. [current] moves only once an ordinary span is
+	// given, so a larger span or a refused one costs the next no room.
+	const bool dedicated           = size > chunk_size;
 	rbtrend_transient_chunk *chunk = nullptr;
 	uint64_t offset               = 0;
-	while (frame.current < frame.chunks.size()) {
-		rbtrend_transient_chunk *candidate = frame.chunks[frame.current];
+	size_t index                  = frame.current;
+	while (!dedicated && index < frame.chunks.size()) {
+		rbtrend_transient_chunk *candidate = frame.chunks[index];
 		const uint64_t aligned            = rbtrend_transient_align(candidate->write_offset, alignment);
 		if (aligned <= candidate->size && size <= candidate->size - aligned) {
 			chunk  = candidate;
 			offset = aligned;
 			break;
 		}
-		++frame.current;
+		++index;
 	}
 
 	if (!chunk) {
-		// One of the usual size, or one made for this span alone if it is
-		// larger than that.
-		const bool dedicated      = size > chunk_size;
-		const uint64_t new_size   = dedicated ? size : chunk_size;
-		const uint64_t limit      = instance->desc.transient_memory_limit;
-		const bool over_limit     = limit != 0 && (arena.allocated > limit || new_size > limit - arena.allocated);
+		const uint64_t new_size = dedicated ? size : chunk_size;
+		const uint64_t limit    = instance->desc.transient_memory_limit;
+		const bool over_limit   = limit != 0 && (arena.allocated > limit || new_size > limit - arena.allocated);
 		if (over_limit)
 			return rbtrend_fail(error, RBT_RESULT_LIMIT, "%llu more bytes would pass transient_memory_limit (%llu of %llu in use)", (unsigned long long)new_size,
 			                   (unsigned long long)arena.allocated, (unsigned long long)limit);
 		if (const RBT_RESULT made = rbtrend_transient_chunk_create(instance, new_size, &chunk, error))
 			return made;
 		chunk->dedicated = dedicated;
+		index            = frame.chunks.size();
 		try {
 			frame.chunks.push_back(chunk);
 		} catch (...) {
@@ -196,9 +199,9 @@ static RBT_RESULT rbtrend_transient_take(
 			return rbtrend_fail(error, RBT_RESULT_OUT_OF_MEMORY, "no memory to keep a chunk of transient memory");
 		}
 		arena.allocated += new_size;
-		frame.current    = frame.chunks.size() - 1;
-		offset           = 0;
 	}
+	if (!dedicated)
+		frame.current = index;
 
 	chunk->write_offset = offset + size;
 

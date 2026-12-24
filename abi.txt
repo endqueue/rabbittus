@@ -109,6 +109,9 @@ const RBTMATH_SHAPE_KIND_BOX = 3
 const RBTMATH_SHAPE_KIND_CAPSULE = 2
 const RBTMATH_SHAPE_KIND_NONE = 0
 const RBTMATH_SHAPE_KIND_SPHERE = 1
+const RBTMATH_SOLAR_REFRACTION_NONE = 1
+const RBTMATH_SOLAR_REFRACTION_STANDARD = 2
+const RBTMATH_SOLAR_REFRACTION_UNKNOWN = 0
 const RBTREND_BATCH_CAP_BUTT = 1
 const RBTREND_BATCH_CAP_ROUND = 3
 const RBTREND_BATCH_CAP_SQUARE = 2
@@ -368,6 +371,11 @@ const RBTTEXT_FACE_KIND_STROKE = 2
 const RBTTEXT_FEATURE_CONTEXTUAL_ALTERNATES = 4
 const RBTTEXT_FEATURE_KERNING = 1
 const RBTTEXT_FEATURE_LIGATURES = 2
+const RBTTEXT_OUTLINE_SEGMENT_KIND_CLOSE = 5
+const RBTTEXT_OUTLINE_SEGMENT_KIND_CUBIC = 4
+const RBTTEXT_OUTLINE_SEGMENT_KIND_LINE = 2
+const RBTTEXT_OUTLINE_SEGMENT_KIND_MOVE = 1
+const RBTTEXT_OUTLINE_SEGMENT_KIND_QUADRATIC = 3
 const RBT_RESULT_ARCHIVE_MALFORMED = 1002
 const RBT_RESULT_ARCHIVE_NOT_AN_ARCHIVE = 1001
 const RBT_RESULT_ARCHIVE_UNKNOWN_METHOD = 1003
@@ -390,6 +398,7 @@ const RBT_RESULT_STRUCT_WRONG_TYPE = 9
 const RBT_RESULT_SYNC_ADDRESS_IN_USE = 2001
 const RBT_RESULT_SYNC_NOT_CONNECTED = 2002
 const RBT_RESULT_TEXT_ATLAS_MISMATCH = 6002
+const RBT_RESULT_TEXT_EMBEDDING_FORBIDDEN = 6003
 const RBT_RESULT_TEXT_NOT_A_FONT = 6001
 const RBT_RESULT_TIMEOUT = 12
 const RBT_RESULT_UNSUPPORTED = 7
@@ -424,6 +433,7 @@ const RBT_STRUCT_TYPE_MATH_NOISE_WARP_DESC = 4008
 const RBT_STRUCT_TYPE_MATH_POLY_BOOLEAN_DESC = 4003
 const RBT_STRUCT_TYPE_MATH_POLY_OFFSET_DESC = 4004
 const RBT_STRUCT_TYPE_MATH_POLY_SKELETON_DESC = 4005
+const RBT_STRUCT_TYPE_MATH_SOLAR_POSITION_DESC = 4009
 const RBT_STRUCT_TYPE_MAX_ENUM = 2147483647
 const RBT_STRUCT_TYPE_REND_ATMOSPHERE_DESC = 5036
 const RBT_STRUCT_TYPE_REND_BATCH_DESC = 5026
@@ -679,6 +689,7 @@ fn rbtmath_ray_clip_aabb _Bool (RBTMATH_RAY *, const RBTMATH_AABB *)
 fn rbtmath_shell_medium_compute_density RBT_RESULT (const RBTMATH_SHELL_MEDIUM *, const float *, uint32_t, float *, RBTMATH_ERROR *)
 fn rbtmath_shell_medium_compute_phase RBT_RESULT (const RBTMATH_SHELL_MEDIUM *, const float *, uint32_t, float *, RBTMATH_ERROR *)
 fn rbtmath_shell_medium_compute_transmittance RBT_RESULT (const RBTMATH_SHELL_MEDIUM *, const float *, const float *, uint32_t, uint32_t, float *, RBTMATH_ERROR *)
+fn rbtmath_solar_compute_positions RBT_RESULT (const RBTMATH_SOLAR_POSITION_DESC *, const RBTMATH_SOLAR_INSTANT *, uint32_t, RBTMATH_SOLAR_POSITION *, RBTMATH_ERROR *)
 fn rbtrend_atmosphere_create RBT_RESULT (rbtrend_instance, const RBTREND_ATMOSPHERE_DESC *, rbtrend_atmosphere *, RBTREND_ERROR *)
 fn rbtrend_atmosphere_destroy void (rbtrend_atmosphere)
 fn rbtrend_atmosphere_set_medium RBT_RESULT (rbtrend_atmosphere, const RBTMATH_SHELL_MEDIUM *, RBTREND_ERROR *)
@@ -946,8 +957,10 @@ fn rbttext_face_destroy void (rbttext_face)
 fn rbttext_face_find_glyph RBT_RESULT (rbttext_face, uint32_t, uint32_t *)
 fn rbttext_face_get_axis RBT_RESULT (rbttext_face, uint32_t, RBTTEXT_AXIS *)
 fn rbttext_face_get_axis_count uint32_t (rbttext_face)
+fn rbttext_face_get_glyph_outline RBT_RESULT (rbttext_face, uint32_t, uint32_t, RBTTEXT_OUTLINE_SEGMENT *, uint32_t, uint32_t *, RBTTEXT_ERROR *)
 fn rbttext_face_get_glyph_strokes RBT_RESULT (rbttext_face, uint32_t, const RbtVec2 **, uint32_t *, const RBTTEXT_STROKE_POLYLINE **, uint32_t *)
 fn rbttext_face_get_metrics RBT_RESULT (rbttext_face, RBTTEXT_FACE_METRICS *)
+fn rbttext_face_write_subset RBT_RESULT (rbttext_face, const uint32_t *, uint32_t, uint64_t, void *, uint64_t, uint64_t *, RBTTEXT_ERROR *)
 fn rbttext_generate_glyph RBT_RESULT (const RBTTEXT_GLYPH_GENERATE_DESC *, void *, uint64_t, RBTTEXT_GLYPH_IMAGE *, RBTTEXT_ERROR *)
 fn rbttext_layout_build RBT_RESULT (rbttext_layout, const RBTTEXT_LAYOUT_DESC *, RBTTEXT_ERROR *)
 fn rbttext_layout_create RBT_RESULT (rbttext_layout *)
@@ -985,6 +998,9 @@ macro RBTMATH_NOISE_VOLUME_MAX_SIZE 256u
 macro RBTMATH_POLY_COORD_LIMIT ((int64_t)1 << 40)
 macro RBTMATH_POLY_NO_RING UINT32_MAX
 macro RBTMATH_SHELL_MEDIUM_MAX_STEPS 1024u
+macro RBTMATH_SOLAR_MAX_DELTA_T_SECONDS 1000000.0
+macro RBTMATH_SOLAR_MAX_YEAR 9999
+macro RBTMATH_SOLAR_MIN_YEAR 1
 macro RBTMATH_TAN_MAX_ARGUMENT 1048576.0
 macro RBTREND_ATMOSPHERE_MAX_MULTIPLE_SCATTERING_SIZE 128u
 macro RBTREND_ATMOSPHERE_MAX_STEPS 256u
@@ -1565,6 +1581,21 @@ field RBTMATH_SHELL_MEDIUM.absorption_extinction @56 float[3]
 field RBTMATH_SHELL_MEDIUM.absorption_center_height @68 float
 field RBTMATH_SHELL_MEDIUM.absorption_half_width @72 float
 field RBTMATH_SHELL_MEDIUM.ground_albedo @76 float[3]
+struct RBTMATH_SOLAR_INSTANT size=16 align=8
+field RBTMATH_SOLAR_INSTANT.year @0 int32_t
+field RBTMATH_SOLAR_INSTANT.month @4 uint16_t
+field RBTMATH_SOLAR_INSTANT.day @6 uint16_t
+field RBTMATH_SOLAR_INSTANT.utc_seconds @8 double
+struct RBTMATH_SOLAR_POSITION size=40 align=8
+field RBTMATH_SOLAR_POSITION.azimuth_radians @0 double
+field RBTMATH_SOLAR_POSITION.elevation_radians @8 double
+field RBTMATH_SOLAR_POSITION.direction @16 double[3]
+struct RBTMATH_SOLAR_POSITION_DESC size=48 align=8
+field RBTMATH_SOLAR_POSITION_DESC.base @0 RBT_STRUCT_BASE
+field RBTMATH_SOLAR_POSITION_DESC.latitude_degrees @16 double
+field RBTMATH_SOLAR_POSITION_DESC.longitude_degrees @24 double
+field RBTMATH_SOLAR_POSITION_DESC.delta_t_seconds @32 double
+field RBTMATH_SOLAR_POSITION_DESC.refraction @40 RBTMATH_SOLAR_REFRACTION
 struct RBTMATH_SWEEP size=136 align=8
 field RBTMATH_SWEEP.shape @0 RBTMATH_SHAPE
 field RBTMATH_SWEEP.direction @104 RbtDVec3
@@ -2789,6 +2820,14 @@ field RBTTEXT_LINE.box_left @28 float
 field RBTTEXT_LINE.box_top @32 float
 field RBTTEXT_LINE.box_right @36 float
 field RBTTEXT_LINE.box_bottom @40 float
+struct RBTTEXT_OUTLINE_SEGMENT size=28 align=4
+field RBTTEXT_OUTLINE_SEGMENT.kind @0 RBTTEXT_OUTLINE_SEGMENT_KIND
+field RBTTEXT_OUTLINE_SEGMENT.x1 @4 float
+field RBTTEXT_OUTLINE_SEGMENT.y1 @8 float
+field RBTTEXT_OUTLINE_SEGMENT.x2 @12 float
+field RBTTEXT_OUTLINE_SEGMENT.y2 @16 float
+field RBTTEXT_OUTLINE_SEGMENT.x @20 float
+field RBTTEXT_OUTLINE_SEGMENT.y @24 float
 struct RBTTEXT_RUN size=36 align=4
 field RBTTEXT_RUN.first_glyph @0 uint32_t
 field RBTTEXT_RUN.glyph_count @4 uint32_t
@@ -2958,6 +2997,10 @@ typedef RBTMATH_RAY = struct RBTMATH_RAY
 typedef RBTMATH_SHAPE = struct RBTMATH_SHAPE
 typedef RBTMATH_SHAPE_KIND = enum RBTMATH_SHAPE_KIND
 typedef RBTMATH_SHELL_MEDIUM = struct RBTMATH_SHELL_MEDIUM
+typedef RBTMATH_SOLAR_INSTANT = struct RBTMATH_SOLAR_INSTANT
+typedef RBTMATH_SOLAR_POSITION = struct RBTMATH_SOLAR_POSITION
+typedef RBTMATH_SOLAR_POSITION_DESC = struct RBTMATH_SOLAR_POSITION_DESC
+typedef RBTMATH_SOLAR_REFRACTION = enum RBTMATH_SOLAR_REFRACTION
 typedef RBTMATH_SWEEP = struct RBTMATH_SWEEP
 typedef RBTMATH_SWEEP_HIT = struct RBTMATH_SWEEP_HIT
 typedef RBTMATH_VOLUME = struct RBTMATH_VOLUME
@@ -3125,6 +3168,8 @@ typedef RBTTEXT_LAYOUT_DESC = struct RBTTEXT_LAYOUT_DESC
 typedef RBTTEXT_LAYOUT_INFO = struct RBTTEXT_LAYOUT_INFO
 typedef RBTTEXT_LFF_FACE_DESC = struct RBTTEXT_LFF_FACE_DESC
 typedef RBTTEXT_LINE = struct RBTTEXT_LINE
+typedef RBTTEXT_OUTLINE_SEGMENT = struct RBTTEXT_OUTLINE_SEGMENT
+typedef RBTTEXT_OUTLINE_SEGMENT_KIND = enum RBTTEXT_OUTLINE_SEGMENT_KIND
 typedef RBTTEXT_RUN = struct RBTTEXT_RUN
 typedef RBTTEXT_SEGMENT = struct RBTTEXT_SEGMENT
 typedef RBTTEXT_SHX_FACE_DESC = struct RBTTEXT_SHX_FACE_DESC

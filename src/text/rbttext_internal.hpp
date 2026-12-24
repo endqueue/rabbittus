@@ -270,6 +270,7 @@ struct rbttext_atlas_entry
     float plane_bottom;
 };
 RBT_PLAIN_DATA(rbttext_atlas_entry);
+RBT_PLAIN_DATA(RBTTEXT_OUTLINE_SEGMENT);
 
 struct rbttext_atlas_t
 {
@@ -304,5 +305,19 @@ struct rbttext_glyph_bounds
 RBT_RESULT rbttext_glyph_render(rbttext_face face, uint32_t glyph, double pixels_per_em, double distance_range,
                              uint32_t max_edges, uint8_t *pixels, rbttext_glyph_bounds *out_bounds,
                              RBTTEXT_ERROR *error);
+
+// One glyph drawn for a subset's bound (rbttext_face_write_subset(), card
+// A112; rbttext_subset.cpp, step 2a), through the outline call's counting
+// builder: its segments and moves at their Type 2 sizes, or the operations
+// its charstring ran where they are more, nothing stored.
+// Allocates nothing of Rabbittus Text's.
+struct rbttext_bound_draw
+{
+    uint64_t bytes; // never below the glyph's flattened charstring, a seac's base and accent included
+    bool drawn;     // HarfBuzz read the glyph
+    bool spent;     // the work budget a glyph is drawn within ran out
+};
+
+rbttext_bound_draw rbttext_draw_bound(rbttext_face face, uint32_t glyph);
 
 #endif // RBTTEXT_INTERNAL_HPP

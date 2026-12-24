@@ -5,7 +5,10 @@
 //
 // The input's first byte says which; the rest is what it reads:
 //   0: a font file. A face that opens is laid out, and the glyphs of the
-//      layout are generated into an atlas, which is saved and loaded again.
+//      layout are generated into an atlas, which is saved and loaded again;
+//      then the outlines of the layout's glyphs and of every glyph id below
+//      64 are taken at LOOSE_SEGMENTS (1 << 18: a fill of 7 MB, never no
+//      cap).
 //   1: a Hershey font, from U+0020. A face that opens is laid out, and its
 //      strokes taken.
 //   2: a font file's size (4 bytes, little-endian), the font, then a saved
@@ -30,10 +33,21 @@
 //   43 (44 points); 15: at max_steps 16 (its costliest glyph, the S, takes
 //   17: a code 7, a code 9 list and a code 14 skip among them);
 //   16: a font file, its atlases at max_edges 3 (font A, whose glyphs have
-//   4; card A106: seed caps_edges.bin, font_a.bin with this first byte).
+//   4; card A106: seed caps_edges.bin, font_a.bin with this first byte);
+//   17: a font file, the same glyphs' outlines at max_segments 5 (font A,
+//   whose glyphs have 6; card A111: seed caps_segments.bin, font_a.bin with
+//   this first byte);
+//   18: a face's subset (card A112): a byte n (1 to 8), n little-endian
+//   u16 glyph ids, then a font file, its face subset at SUBSET_CAP (1 MiB),
+//   so a bomb ends as RBT_RESULT_LIMIT (seeds subset_*.bin, over the fonts
+//   tests/data/rbttext holds for the subset tests).
 // The corpus's varc_edges.bin is selector 0 over
 // tests/data/rbttext/rbttext_varc_edges.ttf, a VARC glyph of 4,000,000
-// edges at 'a': refused at LOOSE_EDGES, HarfBuzz's budget spent.
+// edges at 'a': refused at LOOSE_EDGES, HarfBuzz's budget spent. cff.bin,
+// cff2.bin, color.bin, cbdt.bin, varc_budget.bin and varc_huge.bin are
+// selector 0 over card A111's fonts there: CFF's interpreters, the COLR, sbix
+// and CBDT readers and VARC's transforms, which an outline reaches
+// (varc_budget.bin spends HarfBuzz's whole budget each draw).
 // Every atlas but selector 16's caps a glyph at 1 << 16 edges
 // (LOOSE_EDGES), never no cap, which a VARC glyph would take to 1.6 GB and
 // twenty minutes, so the corpus's glyphs generate as they did before it.
@@ -48,13 +62,32 @@
 // - an atlas saved and loaded again has the same glyphs and pages;
 // - under a tight max_edges, no desc is refused for it, each glyph is
 //   generated as under the loose cap or refused naming max_edges, and what
-//   a tight atlas holds a loose one holds alike.
+//   a tight atlas holds a loose one holds alike;
+// - an outline is never refused as an invalid argument, is counted twice
+//   alike and filled as counted, one short is RBT_RESULT_LIMIT with the
+//   count, and a refusal writes nothing; every point is finite, every
+//   contour closed at its start and every unused field 0;
+// - under a tight max_segments, a glyph OK at c segments loosely is refused
+//   for the cap exactly when c is over it, else has the same segments;
+// - glyphs whose outlines have S segments, 3 * S within LOOSE_EDGES, are not
+//   refused for edges by selector 0's atlas;
+// - a subset is never refused as an invalid argument, refuses with out_size
+//   as rbttext.h says and writes nothing then; one that is OK reopens as a
+//   face of at most the source's glyphs and more than the highest id named,
+//   no composite naming an id at or past its count, its directory only the
+//   list's tags, its size within the cap, and a second run the same bytes;
+//   a CFF face's is refused by its estimate at a cap a byte smaller; and of
+//   a face with no axes, each named glyph with an outline draws from the
+//   subset as many segments, of the same kinds.
 
 #include "rbtfuzz.hpp"
+
+#include "../rbttext_sfnt_read.h"
 
 #include "text/rbttext.h"
 
 #include <algorithm>
+#include <math.h>
 #include <string.h>
 #include <vector>
 
@@ -70,6 +103,11 @@ constexpr uint32_t PAGE = 64;
 constexpr uint32_t MAX_PAGES = 16;
 constexpr uint32_t LOOSE_EDGES = 1u << 16;
 constexpr uint32_t TIGHT_EDGES = 3;
+constexpr uint32_t LOOSE_SEGMENTS = 1u << 18;
+constexpr uint32_t TIGHT_SEGMENTS = 5;
+constexpr uint32_t OUTLINE_GLYPHS = 64; // ids taken whatever the layout holds
+constexpr uint64_t SUBSET_CAP = 1u << 20;
+constexpr uint32_t SUBSET_MAX_IDS = 8;
 
 bool message_is_terminated(const RBTTEXT_ERROR &error)
 {
@@ -246,7 +284,191 @@ rbttext_layout lay_out(rbttext_face face, rbttext_chain *out_chain)
     return layout;
 }
 
-void fuzz_font(const uint8_t *data, size_t size, const outline_caps &caps)
+bool refused_for_edges(RBT_RESULT result, const RBTTEXT_ERROR &error)
+{
+    return result == RBT_RESULT_LIMIT && strstr(error.message, "max_edges") != nullptr;
+}
+
+// An outline's result, count and segments (when OK).
+struct outline
+{
+    RBT_RESULT result;
+    uint32_t count;
+    std::vector<RBTTEXT_OUTLINE_SEGMENT> segments;
+};
+
+bool is_marked(const RBTTEXT_OUTLINE_SEGMENT *segments, size_t count)
+{
+    const uint8_t *bytes = (const uint8_t *)segments;
+    for (size_t i = 0; i < count * sizeof(*segments); i++)
+    {
+        if (bytes[i] != 0xA5)
+            return false;
+    }
+    return true;
+}
+
+// Each contour a MOVE, at least one segment and a CLOSE, ending at the
+// MOVE's bits; every point finite, every unused field 0.
+void check_outline_form(const std::vector<RBTTEXT_OUTLINE_SEGMENT> &segments, uint32_t count)
+{
+    bool open = false;
+    uint32_t drawn = 0;
+    float start_x = 0.0f, start_y = 0.0f, last_x = 0.0f, last_y = 0.0f;
+    for (uint32_t i = 0; i < count; i++)
+    {
+        const RBTTEXT_OUTLINE_SEGMENT &s = segments[i];
+        RBTFUZZ_CHECK(isfinite(s.x1) && isfinite(s.y1) && isfinite(s.x2) && isfinite(s.y2) && isfinite(s.x) &&
+                       isfinite(s.y));
+        const bool curve = s.kind == RBTTEXT_OUTLINE_SEGMENT_KIND_QUADRATIC || s.kind == RBTTEXT_OUTLINE_SEGMENT_KIND_CUBIC;
+        if (!curve)
+            RBTFUZZ_CHECK(s.x1 == 0.0f && s.y1 == 0.0f);
+        if (s.kind != RBTTEXT_OUTLINE_SEGMENT_KIND_CUBIC)
+            RBTFUZZ_CHECK(s.x2 == 0.0f && s.y2 == 0.0f);
+        if (s.kind == RBTTEXT_OUTLINE_SEGMENT_KIND_MOVE)
+        {
+            RBTFUZZ_CHECK(!open);
+            open = true;
+            drawn = 0;
+            start_x = s.x;
+            start_y = s.y;
+        }
+        else if (s.kind == RBTTEXT_OUTLINE_SEGMENT_KIND_CLOSE)
+        {
+            RBTFUZZ_CHECK(open && drawn > 0);
+            RBTFUZZ_CHECK(s.x == 0.0f && s.y == 0.0f);
+            RBTFUZZ_CHECK(memcmp(&start_x, &last_x, sizeof(float)) == 0 && memcmp(&start_y, &last_y, sizeof(float)) == 0);
+            open = false;
+        }
+        else
+        {
+            RBTFUZZ_CHECK(open && (curve || s.kind == RBTTEXT_OUTLINE_SEGMENT_KIND_LINE));
+            drawn++;
+        }
+        last_x = s.x;
+        last_y = s.y;
+    }
+    RBTFUZZ_CHECK(!open);
+}
+
+// [glyph]'s outline at [max_segments]: counted twice, filled one short and
+// whole.
+outline take_outline(rbttext_face face, uint32_t glyph, uint32_t max_segments)
+{
+    outline o;
+    o.count = 0xA5A5A5A5u;
+    uint32_t again = 0xA5A5A5A5u;
+    RBTTEXT_ERROR error;
+    o.result = rbttext_face_get_glyph_outline(face, glyph, max_segments, nullptr, 0, &o.count, &error);
+    RBTFUZZ_CHECK(message_is_terminated(error));
+    RBTFUZZ_CHECK(o.result != RBT_RESULT_INVALID_ARGUMENT);
+    RBTFUZZ_CHECK(rbttext_face_get_glyph_outline(face, glyph, max_segments, nullptr, 0, &again, nullptr) == o.result);
+    RBTFUZZ_CHECK(again == o.count);
+    uint32_t filled = 0xA5A5A5A5u;
+    if (o.result != RBT_RESULT_OK)
+    {
+        RBTFUZZ_CHECK(o.count == 0 || (o.result == RBT_RESULT_LIMIT && o.count == UINT32_MAX));
+        RBTTEXT_OUTLINE_SEGMENT marked[4];
+        memset(marked, 0xA5, sizeof(marked));
+        RBTFUZZ_CHECK(rbttext_face_get_glyph_outline(face, glyph, max_segments, marked, 4, &filled, nullptr) ==
+                       o.result);
+        RBTFUZZ_CHECK(filled == o.count);
+        RBTFUZZ_CHECK(is_marked(marked, 4));
+        return o;
+    }
+    RBTFUZZ_CHECK(o.count <= max_segments);
+    if (o.count == 0)
+        return o;
+    RBTFUZZ_CHECK(o.count >= 3);
+    o.segments.resize((size_t)o.count + 1);
+    memset(o.segments.data(), 0xA5, o.segments.size() * sizeof(o.segments[0]));
+    RBTFUZZ_CHECK(rbttext_face_get_glyph_outline(face, glyph, max_segments, o.segments.data(), o.count - 1, &filled,
+                                                 nullptr) == RBT_RESULT_LIMIT);
+    RBTFUZZ_CHECK(filled == o.count);
+    RBTFUZZ_CHECK(is_marked(o.segments.data(), o.segments.size()));
+    filled = 0xA5A5A5A5u;
+    RBTFUZZ_CHECK(rbttext_face_get_glyph_outline(face, glyph, max_segments, o.segments.data(), o.count, &filled,
+                                                 nullptr) == RBT_RESULT_OK);
+    RBTFUZZ_CHECK(filled == o.count);
+    RBTFUZZ_CHECK(is_marked(&o.segments[o.count], 1));
+    o.segments.pop_back();
+    check_outline_form(o.segments, o.count);
+    return o;
+}
+
+// The glyph ids whose outlines are taken: the layout's, and every one below
+// OUTLINE_GLYPHS, each once.
+std::vector<uint32_t> outline_glyphs(rbttext_layout layout, uint32_t glyph_count, std::vector<uint32_t> *out_laid_out)
+{
+    const RBTTEXT_GLYPH *glyphs = nullptr;
+    uint32_t count = 0;
+    if (rbttext_layout_get_glyphs(layout, &glyphs, &count) != RBT_RESULT_OK)
+        count = 0;
+    for (uint32_t i = 0; i < count; i++)
+        out_laid_out->push_back(glyphs[i].glyph);
+    std::sort(out_laid_out->begin(), out_laid_out->end());
+    out_laid_out->erase(std::unique(out_laid_out->begin(), out_laid_out->end()), out_laid_out->end());
+    std::vector<uint32_t> ids = *out_laid_out;
+    for (uint32_t g = 0; g < glyph_count && g < OUTLINE_GLYPHS; g++)
+        ids.push_back(g);
+    std::sort(ids.begin(), ids.end());
+    ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+    return ids;
+}
+
+// Selector 0's outlines, after its atlas took the layout: [edges_refused],
+// whether it was refused for a glyph's edges.
+void fuzz_outlines(rbttext_face face, rbttext_layout layout, uint32_t glyph_count, bool edges_refused)
+{
+    std::vector<uint32_t> laid_out;
+    const std::vector<uint32_t> ids = outline_glyphs(layout, glyph_count, &laid_out);
+    bool within_edges = true; // every glyph laid out is OK, 3 edges a segment within the atlas's cap
+    for (uint32_t glyph : ids)
+    {
+        const outline o = take_outline(face, glyph, LOOSE_SEGMENTS);
+        if (std::binary_search(laid_out.begin(), laid_out.end(), glyph))
+            within_edges = within_edges && o.result == RBT_RESULT_OK && 3 * (uint64_t)o.count <= LOOSE_EDGES;
+    }
+    RBTFUZZ_CHECK(!(within_edges && edges_refused));
+}
+
+// Selector 17: the same glyphs' outlines at TIGHT_SEGMENTS against
+// LOOSE_SEGMENTS.
+void fuzz_outline_cap(const uint8_t *data, size_t size)
+{
+    RBTTEXT_FACE_DESC desc = face_desc(data, size, LOOSE);
+    rbttext_face face = nullptr;
+    if (rbttext_face_create(&desc, &face, nullptr) != RBT_RESULT_OK)
+        return;
+    rbttext_chain chain = nullptr;
+    rbttext_layout layout = lay_out(face, &chain);
+    std::vector<uint32_t> laid_out;
+    for (uint32_t glyph : outline_glyphs(layout, metrics_of(face).glyph_count, &laid_out))
+    {
+        const outline loose = take_outline(face, glyph, LOOSE_SEGMENTS);
+        const outline tight = take_outline(face, glyph, TIGHT_SEGMENTS);
+        const bool capped = tight.result == RBT_RESULT_LIMIT && tight.count == UINT32_MAX;
+        if (loose.result != RBT_RESULT_OK)
+        {
+            RBTFUZZ_CHECK(tight.result != RBT_RESULT_OK);
+            continue;
+        }
+        RBTFUZZ_CHECK(capped == (loose.count > TIGHT_SEGMENTS));
+        if (capped)
+            continue;
+        RBTFUZZ_CHECK(tight.result == RBT_RESULT_OK);
+        RBTFUZZ_CHECK(tight.count == loose.count);
+        RBTFUZZ_CHECK(tight.segments.size() == loose.segments.size() &&
+                       (loose.segments.empty() || memcmp(tight.segments.data(), loose.segments.data(),
+                                                         loose.segments.size() * sizeof(loose.segments[0])) == 0));
+    }
+    rbttext_layout_destroy(layout);
+    rbttext_chain_destroy(chain);
+    rbttext_face_destroy(face);
+}
+
+// [outlines]: whether the outlines are taken too (selector 0's).
+void fuzz_font(const uint8_t *data, size_t size, const outline_caps &caps, bool outlines)
 {
     RBTTEXT_FACE_DESC desc = face_desc(data, size, caps);
     rbttext_face face = (rbttext_face)&desc; // must be overwritten
@@ -271,6 +493,7 @@ void fuzz_font(const uint8_t *data, size_t size, const outline_caps &caps)
     RBTFUZZ_CHECK(rbttext_atlas_create(&settings, &atlas, nullptr) == RBT_RESULT_OK);
     result = rbttext_atlas_add_layout(atlas, layout, &error);
     RBTFUZZ_CHECK(message_is_terminated(error));
+    const bool edges_refused = refused_for_edges(result, error);
     if (result == RBT_RESULT_OK)
     {
         uint64_t saved_size = 0;
@@ -314,6 +537,8 @@ void fuzz_font(const uint8_t *data, size_t size, const outline_caps &caps)
         RBTFUZZ_CHECK(result == RBT_RESULT_LIMIT || result == RBT_RESULT_INVALID_ARGUMENT ||
                        result == RBT_RESULT_OUT_OF_MEMORY);
     }
+    if (outlines)
+        fuzz_outlines(face, layout, metrics.glyph_count, edges_refused);
     rbttext_atlas_destroy(atlas);
     rbttext_layout_destroy(layout);
     rbttext_chain_destroy(chain);
@@ -356,11 +581,6 @@ bool same_image(const RBTTEXT_GLYPH_IMAGE &a, const RBTTEXT_GLYPH_IMAGE &b)
 {
     return a.width == b.width && a.height == b.height && a.plane_left == b.plane_left && a.plane_top == b.plane_top &&
            a.plane_right == b.plane_right && a.plane_bottom == b.plane_bottom;
-}
-
-bool refused_for_edges(RBT_RESULT result, const RBTTEXT_ERROR &error)
-{
-    return result == RBT_RESULT_LIMIT && strstr(error.message, "max_edges") != nullptr;
 }
 
 // Selector 16: a font's layout generated into an atlas at max_edges 3 and
@@ -728,6 +948,133 @@ void fuzz_atlas(const uint8_t *data, size_t size)
     }
     rbttext_face_destroy(face);
 }
+
+// Selector 18: a face's subset of the ids the input names.
+void fuzz_subset(const uint8_t *data, size_t size)
+{
+    const uint32_t n = data[0];
+    if (n < 1 || n > SUBSET_MAX_IDS || size < 1 + 2 * (size_t)n)
+        return;
+    uint32_t ids[SUBSET_MAX_IDS];
+    uint32_t highest = 0;
+    for (uint32_t i = 0; i < n; i++)
+    {
+        ids[i] = data[1 + 2 * i] | ((uint32_t)data[2 + 2 * i] << 8);
+        highest = std::max(highest, ids[i]);
+    }
+    const uint8_t *font = data + 1 + 2 * n;
+    const size_t font_size = size - 1 - 2 * n;
+    RBTTEXT_FACE_DESC desc = face_desc(font, font_size, LOOSE);
+    rbttext_face face = nullptr;
+    if (rbttext_face_create(&desc, &face, nullptr) != RBT_RESULT_OK)
+        return;
+    const uint32_t glyph_count = metrics_of(face).glyph_count;
+    uint64_t subset_size = 0xA5A5A5A5A5A5A5A5ull;
+    RBTTEXT_ERROR error;
+    const RBT_RESULT result = rbttext_face_write_subset(face, ids, n, SUBSET_CAP, nullptr, 0, &subset_size, &error);
+    RBTFUZZ_CHECK(result != RBT_RESULT_INVALID_ARGUMENT);
+    RBTFUZZ_CHECK(result != RBT_RESULT_NOT_IMPLEMENTED);
+    RBTFUZZ_CHECK(message_is_terminated(error));
+    if (result != RBT_RESULT_OK)
+    {
+        RBTFUZZ_CHECK(subset_size == 0 || (result == RBT_RESULT_LIMIT && subset_size == UINT64_MAX));
+        RBTFUZZ_CHECK(result != RBT_RESULT_NOT_FOUND || highest >= glyph_count);
+        rbttext_face_destroy(face);
+        return;
+    }
+    RBTFUZZ_CHECK(highest < glyph_count);
+    RBTFUZZ_CHECK(subset_size > 0 && subset_size <= SUBSET_CAP);
+    std::vector<uint8_t> out((size_t)subset_size + 1, 0xA5);
+    uint64_t written = 0;
+    // One byte short: refused with the size, nothing written.
+    RBTFUZZ_CHECK(rbttext_face_write_subset(face, ids, n, SUBSET_CAP, out.data(), subset_size - 1, &written,
+                                            nullptr) == RBT_RESULT_LIMIT);
+    RBTFUZZ_CHECK(written == subset_size);
+    RBTFUZZ_CHECK(std::all_of(out.begin(), out.end(), [](uint8_t b) { return b == 0xA5; }));
+    const RBT_RESULT wrote = rbttext_face_write_subset(face, ids, n, SUBSET_CAP, out.data(), subset_size, &written,
+                                                       nullptr);
+    RBTFUZZ_CHECK(wrote == RBT_RESULT_OK && written == subset_size);
+    RBTFUZZ_CHECK(out[(size_t)subset_size] == 0xA5);
+    if (wrote != RBT_RESULT_OK)
+    {
+        rbttext_face_destroy(face);
+        return;
+    }
+    out.resize((size_t)subset_size);
+    // A second run, the same bytes.
+    std::vector<uint8_t> again((size_t)subset_size);
+    RBTFUZZ_CHECK(rbttext_face_write_subset(face, ids, n, SUBSET_CAP, again.data(), subset_size, &written,
+                                            nullptr) == RBT_RESULT_OK);
+    RBTFUZZ_CHECK(again == out);
+    // The named glyphs' outlines, held against the subset's below. Not a
+    // variable face's: its instance's points are rounded to integers, so a
+    // contour's closing line may come or go.
+    std::vector<outline> outlines;
+    if (rbttext_face_get_axis_count(face) == 0)
+    {
+        for (uint32_t i = 0; i < n; i++)
+            outlines.push_back(take_outline(face, ids[i], LOOSE_SEGMENTS));
+    }
+    // A cap one byte under it: refused, and for a CFF face by the estimate
+    // made before HarfBuzz runs, which is never below the output.
+    if (subset_size > 1)
+    {
+        RBTFUZZ_CHECK(rbttext_face_write_subset(face, ids, n, subset_size - 1, nullptr, 0, &written, &error) ==
+                      RBT_RESULT_LIMIT);
+        RBTFUZZ_CHECK(written == UINT64_MAX);
+        SfntBytes cff;
+        if (sfnt_table(SfntBytes{out.data(), out.size()}, "CFF ", &cff))
+            RBTFUZZ_CHECK(strstr(error.message, "bound") != nullptr);
+    }
+    rbttext_face_destroy(face);
+    // The output: only the list's tags, every composite's ids below its count.
+    static const char *const LIST[9] = {"head", "hhea", "hmtx", "maxp", "loca", "glyf", "CFF ", "post", "OS/2"};
+    const SfntBytes sfnt = {out.data(), out.size()};
+    const uint32_t tables = sfnt_table_count(sfnt);
+    RBTFUZZ_CHECK(tables > 0);
+    for (uint32_t i = 0; i < tables; i++)
+    {
+        uint32_t tag = 0, offset = 0, length = 0;
+        RBTFUZZ_CHECK(sfnt_table_at(sfnt, i, &tag, &offset, &length));
+        bool listed = false;
+        for (const char *t : LIST)
+            listed = listed || tag == sfnt_tag(t);
+        RBTFUZZ_CHECK(listed);
+    }
+    const uint32_t out_count = sfnt_glyph_count(sfnt);
+    RBTFUZZ_CHECK(out_count > highest && out_count <= glyph_count);
+    SfntBytes glyf;
+    if (sfnt_table(sfnt, "glyf", &glyf))
+    {
+        for (uint32_t g = 0; g < out_count; g++)
+        {
+            SfntBytes bytes;
+            SfntGlyphInfo info;
+            RBTFUZZ_CHECK(sfnt_glyph(sfnt, g, &bytes));
+            // Read whole, but a composite whose last record says another
+            // follows where the source ends: copied as it is, and drawn so.
+            RBTFUZZ_CHECK(sfnt_glyph_info(bytes, &info) || (info.contours < 0 && info.component_count > 0));
+            for (uint32_t c = 0; c < info.component_count && c < 64; c++)
+                RBTFUZZ_CHECK(info.components[c] < out_count);
+        }
+    }
+    RBTTEXT_FACE_DESC reopen = face_desc(out.data(), out.size(), LOOSE);
+    rbttext_face reopened = nullptr;
+    RBTFUZZ_CHECK(rbttext_face_create(&reopen, &reopened, nullptr) == RBT_RESULT_OK);
+    if (reopened)
+        RBTFUZZ_CHECK(metrics_of(reopened).glyph_count == out_count);
+    for (size_t i = 0; reopened && i < outlines.size(); i++)
+    {
+        const outline &from = outlines[i];
+        if (from.result != RBT_RESULT_OK)
+            continue;
+        const outline to = take_outline(reopened, ids[i], LOOSE_SEGMENTS);
+        RBTFUZZ_CHECK(to.result == RBT_RESULT_OK && to.count == from.count);
+        for (uint32_t s = 0; s < from.count && s < to.count; s++)
+            RBTFUZZ_CHECK(to.segments[s].kind == from.segments[s].kind);
+    }
+    rbttext_face_destroy(reopened);
+}
 } // namespace
 
 extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
@@ -740,7 +1087,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
     switch (data[0])
     {
     case 0:
-        fuzz_font(data + 1, size - 1, LOOSE);
+        fuzz_font(data + 1, size - 1, LOOSE, true);
         break;
     case 1:
         fuzz_hershey(data + 1, size - 1);
@@ -759,19 +1106,19 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         break;
     case 6:
         caps.max_faces = 1;
-        fuzz_font(data + 1, size - 1, caps);
+        fuzz_font(data + 1, size - 1, caps, false);
         break;
     case 7:
         caps.max_tables = 11;
-        fuzz_font(data + 1, size - 1, caps);
+        fuzz_font(data + 1, size - 1, caps, false);
         break;
     case 8:
         caps.max_glyphs = 8;
-        fuzz_font(data + 1, size - 1, caps);
+        fuzz_font(data + 1, size - 1, caps, false);
         break;
     case 9:
         caps.max_axes = 1;
-        fuzz_font(data + 1, size - 1, caps);
+        fuzz_font(data + 1, size - 1, caps, false);
         break;
     case 10:
         tight_lff.max_points = 8;
@@ -783,7 +1130,7 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         break;
     case 12:
         caps.collection_index = 1;
-        fuzz_font(data + 1, size - 1, caps);
+        fuzz_font(data + 1, size - 1, caps, false);
         break;
     case 13:
         tight_shx.max_glyphs = 4;
@@ -799,6 +1146,12 @@ extern "C" int LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)
         break;
     case 16:
         fuzz_edges(data + 1, size - 1);
+        break;
+    case 17:
+        fuzz_outline_cap(data + 1, size - 1);
+        break;
+    case 18:
+        fuzz_subset(data + 1, size - 1);
         break;
     default:
         break;
