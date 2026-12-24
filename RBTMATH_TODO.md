@@ -651,3 +651,12 @@ A draft of a solar position function (the sun's direction from a place on
 Earth, a date and a time with its UTC offset), pure maths over Rabbittus
 Math's own functions, with a golden file and NOAA's worked examples
 within 0.01 degrees. Approved as a draft before it is built (card X21).
+
+Drafted 2026-12-22, for approval: `rbtmath_solar_draft.h` version 4 (card
+A121; record `../prompts/owed_drafts_21_a89_record.md`, "For the user").
+
+**Approved by you 2026-12-23** with its Q1 (b) (the draft's "Q1 (b)" lines built
+in place of those they replace), Q2 to Q4 as recommended. SHA-256 with
+carriage returns removed
+`8c7acf1004bfd0d394db3aab77a9ee9ec9a2d3d213a846f2ee14127fa4c47457`.
+Every session building it checks the SHA-256 first and stops on a mismatch.

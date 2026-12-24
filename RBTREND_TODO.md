@@ -7645,6 +7645,10 @@ its own), its Debug ctests on the Fedora desktop:
 
 Decided yes: a draft of Rend's additions (clip planes a lit surface's fragment discards against, beside the near plane), with its test; built before the caller's sections need it. Approved as a draft before it is built (card X21).
 
+Drafted 2026-12-22, for approval: `rbtrend_lit_clip_planes_draft.h` version 5 (four lenses; written over card A75's layout, so built after A75), SHA-256 with carriage returns removed `76a972c9b5bb7ccd4124e4203a8cdd0c621cdf7bc7789b7a5130dc62b3e0991e`; review card A120; record `../prompts/owed_drafts_20_a85_record.md`. The RADV measurement deciding its Q1 is its test 14, at the build.
+
+**Approved by you 2026-12-23**, version 5 as written (card A120), its questions answered as recommended. Built after A75. Every session building it checks the SHA-256 first and stops on a mismatch. Cards from it: S136, A125, A126.
+
 ### 72. Run-time shader packages in Metal source (card A86, decided 2026-12-01 with you: as recommended)
 
 Decided yes, after card S98's Carrottus format: a draft of a shader package whose Metal half is source the device compiles at run time (SPIR-V and DXIL need nothing new). Approved as a draft before it is built (card X21).
@@ -7669,9 +7673,17 @@ Decided yes: a draft of its own; until it lands the tracer stays opaque and unte
 
 Decided yes: sixteen tests of Rend commands and passes not yet covered, written by a Rend session (in `rabbittustests` where a GPU is needed) before a caller leans on them; the list is the card's. Approved as a draft before it is built (card X21).
 
+Drafted 2026-12-22, for approval: `rbtrend_owed_tests_draft.md` version 5, a test plan (four lenses, the early stop), SHA-256 with carriage returns removed `6b38ccad91091c78afc4223bc7cd796820a1c1585e12c2df63486be2c94130ed`; review card A123; record `../prompts/owed_drafts_23_a91_record.md`.
+
+**Approved by you 2026-12-23**, version 5 as written (card A123), its questions answered as recommended. Every session building it checks the SHA-256 first and stops on a mismatch. Card from it: S137.
+
 ### 77. A directional light's cascades written as a screen-space mask (card A92, decided 2026-12-01 with you: as recommended)
 
 Decided yes: a draft of an appended command writing a directional light's shadow cascades into a screen-space mask a caller's own pass can read, tested against the lit shader's own shadow term. Approved as a draft before it is built (card X21).
+
+Drafted 2026-12-22, for approval: `rbtrend_cascade_mask_draft.h` version 5 (four lenses, the early stop; written over card A75's layout, so built after A75), SHA-256 with carriage returns removed `6c6a42a9660149e89db8d603e2a263d3e0f0c3eb4f7b04a5a20c593adf4a69a5`; review card A122; record `../prompts/owed_drafts_22_a92_record.md`.
+
+**Approved by you 2026-12-23**, version 5 as written (card A122), its questions answered as recommended. Built after A75. Every session building it checks the SHA-256 first and stops on a mismatch. Card from it: A127.
 
 ### 78. Lit shading as a versioned shader module (card A93, decided 2026-12-01 with you: as recommended)
 
@@ -7695,6 +7707,11 @@ blur, outline, tone map, ambient occlusion, the sky's, the shadow mask)
 for a target format ahead of the first compile that meets it, from any
 thread, only when the caller asks (nothing made by default). Compared:
 Hazel's `SceneRenderer::Init()`. Approved as a draft before it is built.
+Card A92's mask adds two pipelines to it (`RBTREND_COMMAND_LIT_CASCADE_MASK`).
+
+### 81. A batch's records written once, and a transient chunk not lost (card A124, decided 2026-12-23 with you: a)
+
+Owed, internal, no draft: `rbtrend_batch_next()` zeroes a record in mapped upload memory before its fields are written over it, out of order (`src/render/rbtrendbatch.cpp`): built on the stack and copied whole instead; and a span larger than a chunk moves `frame.current` past empty chunks in `rbtrend_transient_take()` (`src/render/rbtrendtransient.cpp`), one chunk more kept each such frame until `transient_memory_limit`: left where it was instead; and an ordinary span refused by the limit loses the current chunk's room the same way: a refused take changes nothing (the user's yes, the same day). Each test seen failing first.
 
 
 ## A pass's viewport and scissor (card S110, decided 2026-12-16 with the user: a)
