@@ -60,7 +60,7 @@ static const uint64_t BOUND_OPERATOR_BYTES = 4;
 static const uint64_t BOUND_FRACTION_BYTES = 5;
 // A charstring's numbers are 16.16, and a float holds 24 bits: from 256 on,
 // a point's fraction may be rounded away, and an operand to or from it look
-// like the integer it isn't (card BOT1-1).
+// like the integer it isn't (card A129).
 static const double BOUND_EXACT_BELOW = 256.0;
 // One interpreted operation, each of which HarfBuzz's budget counts, writes a
 // number of 5 bytes at most, or an operator of 2 (a call or a hint, nothing).

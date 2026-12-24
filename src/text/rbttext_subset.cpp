@@ -897,7 +897,7 @@ static RBT_RESULT add_post(hb_face_t *subset, const table_bytes &source, uint8_t
 // ---- Step 6: the output's directory --------------------------------------------
 
 // Whether the directory names [tag] with a byte in it: HarfBuzz writes a
-// table whose copy it couldn't allocate as one of no bytes (card BOT1-2).
+// table whose copy it couldn't allocate as one of no bytes (card A130).
 static bool output_has(const uint8_t *data, uint64_t records, uint32_t count, hb_tag_t tag)
 {
     for (uint32_t i = 0; i < count; i++)
@@ -989,7 +989,7 @@ static bool same_bytes(hb_blob_t *a, hb_blob_t *b)
 }
 
 // Steps 3 to 7, once the face and the ids are checked. The subset is made
-// twice and refused where the two differ (card BOT1-2): HarfBuzz's subsetter
+// twice and refused where the two differ (card A130): HarfBuzz's subsetter
 // passes over some of its failed allocations and answers with a table
 // empty, short or missing, which nothing in the bytes shows, and one
 // failure falls in one making. The same request gives the same bytes, so a

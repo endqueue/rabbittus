@@ -628,9 +628,9 @@ repo's `DECISIONS.md` sets it.
   it gcc inlines HarfBuzz's glyph reading less: an outline counted 5% slower,
   one refused at the whole budget 7%, filled ones 9 to 17% faster.
   Beside the draft, by cards of its build (the workspace's `DECISIONS.md`):
-  the CFF bound counts 5 bytes an operand from 256 units (BOT1-1); the subset
-  is made twice and refused `OUT_OF_MEMORY` where the two differ (BOT1-2); the
-  copy's changes 5 to 9 (BOT1-3 to BOT1-6). BOT1-5's also ends a race in the
+  the CFF bound counts 5 bytes an operand from 256 units (A129); the subset
+  is made twice and refused `OUT_OF_MEMORY` where the two differ (A130); the
+  copy's changes 5 to 9 (A131 to A134). A133's also ends a race in the
   first draws of two CFF2 faces on two threads, there before this call.
   Not verified yet: the Mac (macOS and iOS, `rabbittus-macos-metal`; the six
   subset CRCs compared there first, then Core Text and PDFKit reading the
